@@ -218,7 +218,7 @@ connector, computer-use, payment and all other cards can be allowed in the app o
 denied here. An approval id stands for the card exactly as it was listed: if the card changes, the id no longer works.
 
 **Letting Claude Code answer.** It can always list requests (`bot_approvals`); what it may not allow is shown to it as a
-shortened preview with likely secrets masked. `bot_approval_resolve` exists only when you start the server with one of:
+shortened preview, or not at all when it looks like it holds credentials. `bot_approval_resolve` exists only when you start the server with one of:
 
 | `GROKBOT_MCP_APPROVALS` | Claude may allow, once |
 |---|---|
@@ -259,7 +259,8 @@ Triggers: `cron`, `webhook`, `email` (the bot's inbox), `gmail`, `outlook`, `sla
 `sentry`, `pagerduty`. The API has no call to create a routine, so the client asks the bot to save it in its chat (this
 uses your plan), **switched off**, and then checks the app's own list. The instructions end with a short reference such as
 `[order 3f9a1c2b4d5e]`: by it the client knows its own routine from one somebody else adds, and finds it when you repeat an
-order that had not finished, instead of making a second. Only a routine saved exactly as ordered counts. If the bot leaves
+order that had not finished, instead of making a second. When the reply to the order gets lost, the client keeps looking for
+a few seconds; if it finds nothing, a routine saved later **stays as the bot left it** until you repeat the order. Only a routine saved exactly as ordered counts. If the bot leaves
 it switched on, the client switches it off within seconds and tells you, also whether it already ran. The trigger's settings (schedule, sender,
 repository) come from your words, so compare them in the output before you switch the routine on. The bot is told to
 create nothing when an account isn't connected (tried with Gmail).
@@ -415,7 +416,7 @@ which keeps a turn around 20k tokens rather than 100k+. `/skill:name` still load
 The grokbot agent (and so `grok_agent`) reads and writes files and runs shell commands as your user, like pi and
 Claude Code do. Point `grok_agent` only at directories you trust, and prefer `read_only: true` for research and reviews.
 The MCP tools carry annotations (`grok_agent` is marked destructive), so hosts like Claude Code ask before running it
-unless you allow it. Image sources must be real images, downloads only reach public hosts, and generated files stay
+unless you allow it. Image sources must be real images (local ones whole, with nothing after them), downloads only reach public hosts, and generated files stay
 inside the working directory.
 
 Bots browse pages anyone can write, and their replies reach the model calling the MCP tools, so the bot tools treat
@@ -424,8 +425,8 @@ what that model asks for as untrusted:
 - `bot_send` attaches only whole PNG, JPEG, GIF or WebP files (the structure is checked to the last byte, though a valid image can
   still carry text), never hidden files (no `~/.ssh`, no `.env`). To let it send other files from
   the working directory, start the server with `GROKBOT_MCP_SEND_FILES=1`; the model can't turn that on.
-- Files from a bot are saved in a temp folder, or under `.grokbot/bot-files` in the working directory (never where a
-  test runner or linter picks files up, nor inside another project in the temp folder), under plain names, never over an existing file, readable only by you.
+- Files from a bot are saved only in the working directory or the temp folder, and there always under `.grokbot/bot-files`
+  (so never where a test runner or linter picks files up), under plain names, never over an existing file, readable only by you.
 - Bot text loses terminal control characters and is capped; the tool descriptions mark it as untrusted.
 - Tools that delete, overwrite a bot's instructions or make a bot act outward (`bot_update`, `bot_delete`,
   `bot_fresh_conversation`, `bot_skill_put|remove|make_private`, `bot_secret_delete`, `automation_run|set_enabled|delete`)

@@ -84,6 +84,7 @@ export async function searchCatalog(query: string, signal?: AbortSignal, everyth
       "aiserver.v1.DashboardService",
     );
     for (const p of rows(res.plugins, "plugin catalog", 5000)) all.set(cleanId(p.id), { ...toPlugin(p), connects: Array.isArray(p.mcpServers) && p.mcpServers.length > 0 });
+    if (Array.isArray(res.plugins) && res.plugins.length > 5000) break;
     const next = cleanToken(res.nextPageToken);
     if (!res.nextPageToken && res.hasMore !== true) return { plugins: match(), complete: true };
     if (!next || next === pageToken) break;
@@ -311,7 +312,10 @@ const fromApi = (v: unknown): string => (v === undefined ? "default" : (PERMISSI
 
 export interface ServerPermissions { serverId: string; disabled: string[]; tools: Record<string, string>; reads: string; writes: string }
 
-const toPermissions = (raw: Record<string, unknown>): ServerPermissions & { raw: Record<string, unknown> } => {
+/** `raw` is everything, for writing back and comparing; the rest is for showing, capped. */
+interface RawPermissions { tools: Record<string, unknown>; disabled: unknown[]; reads: unknown; writes: unknown }
+
+const toPermissions = (raw: Record<string, unknown>): ServerPermissions & { raw: RawPermissions } => {
   const policy = record(raw.policy), tools = record(policy.tools);
   return {
     serverId: cleanId(raw.serverId),
@@ -319,7 +323,7 @@ const toPermissions = (raw: Record<string, unknown>): ServerPermissions & { raw:
     tools: Object.fromEntries(Object.entries(tools).slice(0, 500).map(([k, v]) => [clean(k, 200), fromApi(v)])),
     reads: fromApi(policy.reads),
     writes: fromApi(policy.writes),
-    raw: tools,
+    raw: { tools, disabled: Array.isArray(raw.disabledTools) ? raw.disabledTools : [], reads: policy.reads, writes: policy.writes },
   };
 };
 
@@ -340,7 +344,7 @@ export async function setPermissions(serverId: string, change: PermissionChange,
     const current = (await readPermissions(signal)).find((s) => s.serverId === id);
     if (!current) throw new Error(`No connected server ${id} in your tool permissions. Nothing was changed.`);
     // The contract does not say whether the server merges this map or replaces it, so the whole map goes back.
-    const tools = { ...current.raw, ...wanted };
+    const tools = { ...current.raw.tools, ...wanted };
     await rpc(
       "SetGrokBotMcpToolPermissions",
       { serverId: id, tools, ...(change.reads ? { reads: PREFIX + TO_API[change.reads] } : {}), ...(change.writes ? { writes: PREFIX + TO_API[change.writes] } : {}) },
@@ -349,8 +353,9 @@ export async function setPermissions(serverId: string, change: PermissionChange,
     );
     const now = (await readPermissions(signal)).find((s) => s.serverId === id);
     // Exactly the map we sent and the same switched-off tools: an extra grant must not pass as success.
-    const exactly = (x: unknown) => JSON.stringify(sort(x));
-    if (!now || exactly(now.raw) !== exactly(tools) || exactly([...now.disabled].sort()) !== exactly([...current.disabled].sort()) || now.reads !== (change.reads ?? current.reads) || now.writes !== (change.writes ?? current.writes))
+    const exactly = (p: RawPermissions) => JSON.stringify(sort({ tools: p.tools, disabled: p.disabled.map(String).sort(), reads: p.reads ?? null, writes: p.writes ?? null }));
+    const asked: RawPermissions = { ...current.raw, tools, ...(change.reads ? { reads: PREFIX + TO_API[change.reads] } : {}), ...(change.writes ? { writes: PREFIX + TO_API[change.writes] } : {}) };
+    if (!now || exactly(now.raw) !== exactly(asked))
       throw new Error("The app does not show the permissions as asked; check them with `grokbot permissions list`.");
     const { raw: _, ...shown } = now;
     return shown;

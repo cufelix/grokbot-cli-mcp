@@ -89,7 +89,7 @@ describe("image context budget", () => {
     const out = temp();
     const normal = await withFiles(bot, "results", entries, out);
     expect(normal.content.filter(c => c.type === "image")).toHaveLength(0);
-    expect(readdirSync(out)).toHaveLength(5);
+    expect(readdirSync(join(out, ".grokbot", "bot-files"))).toHaveLength(5);
     const explicit = await withFiles(bot, "results", entries, temp(), undefined, true);
     expect(explicit.content.filter(c => c.type === "image")).toHaveLength(4);
     expect(explicit.content.filter(c => c.type === "text" && c.text.startsWith("Saved "))).toHaveLength(5);
@@ -111,6 +111,33 @@ describe("incremental waiting and owner input", () => {
     const second = waitForBot(bot, { after: result.afterSeq, timeoutMs: 30_000 });
     await vi.advanceTimersByTimeAsync(9500);
     expect(await second).toMatchObject({ done: true, replies: [], afterSeq: 4 });
+  });
+  it("goes on after a few failed reads, but not after a refusal or when they keep failing", async () => {
+    vi.useFakeTimers();
+    setup([{ seq: "4", body: b64({ kind: "send-message", message: { type: "text", content: "NEW" } }) }]);
+    const good = fetch as unknown as (url: string) => Promise<Response>;
+    const failing = (times: number, status: number) => {
+      let left = times;
+      vi.stubGlobal("fetch", async (url: string) => (left-- > 0 ? new Response("", { status }) : good(url)));
+    };
+    failing(3, 504);
+    const through = waitForBot(bot, { after: 2, timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await through).toMatchObject({ done: true, replies: [{ text: "NEW" }] });
+    // Also when the very first look, for where to start, fails.
+    setup([{ seq: "3", body: b64({ kind: "message", role: "user", content: "task" }) }, { seq: "4", body: b64({ kind: "send-message", message: { type: "text", content: "NEW" } }) }]);
+    const again = fetch as unknown as (url: string) => Promise<Response>;
+    let first = true;
+    vi.stubGlobal("fetch", async (url: string) => (first ? ((first = false), new Response("", { status: 504 })) : again(url)));
+    const found = waitForBot(bot, { timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await found).toMatchObject({ done: true, replies: [{ text: "NEW" }] });
+    for (const [times, status] of [[4, 504], [1, 403]]) {
+      failing(times, status);
+      const given = expect(waitForBot(bot, { after: 2, timeoutMs: 60_000 })).rejects.toThrow(String(status));
+      await vi.advanceTimersByTimeAsync(20_000);
+      await given;
+    }
   });
   it("returns promptly for a secret request without reading or echoing a provided value", async () => {
     vi.useFakeTimers();

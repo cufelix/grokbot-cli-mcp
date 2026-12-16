@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -101,7 +101,7 @@ describe("approvals: which cards can be allowed at all", () => {
 
 describe("approvals: what an agent may allow", () => {
   let project: string;
-  const rule = (message: object, mode: AgentMode = "strict", machineIds = ["pc-1"]) => agentRefusal(toApproval(entry(message), BOT)!, mode, { cwd: project, machineIds, connected: ["pc-1"] });
+  const rule = (message: object, mode: AgentMode = "strict", machineIds = ["pc-1"]) => agentRefusal(toApproval(entry(message), BOT)!, mode, { cwd: project, machineIds });
   beforeEach(() => {
     project = join(dir, "project");
     mkdirSync(project);
@@ -141,7 +141,7 @@ describe("approvals: what an agent may allow", () => {
   it.skipIf(!posix)("strict: refuses a named pipe, and a server that does not run in a project", () => {
     execFileSync("mkfifo", [join(project, "pipe")]);
     expect(rule(read(`${project}/pipe`))).toMatch(/regular file/);
-    expect(agentRefusal(toApproval(entry(read("/etc/hosts")), BOT)!, "strict", { cwd: "/", machineIds: ["pc-1"], connected: ["pc-1"] })).toBeTruthy();
+    expect(agentRefusal(toApproval(entry(read("/etc/hosts")), BOT)!, "strict", { cwd: "/", machineIds: ["pc-1"] })).toBeTruthy();
   });
 
   it("knows this computer by the app's own id, never by its name", () => {
@@ -158,12 +158,21 @@ describe("approvals: what an agent may allow", () => {
     for (const target of ["cat .env,", "cat ~/.ssh/id_ed25519", "security find-generic-password -w", "echo $API_TOKEN"]) expect(rule(ask({ target }), "commands"), target).toMatch(/credentials/);
     for (const target of ["deploy --header 'Authorization: Bearer fake-value-123'", "fetch https://jane:hunter22@example.com/x", `deploy ${"a1".repeat(20)}`]) expect(rule(ask({ target }), "commands"), target).toMatch(/credentials/);
     expect(rule(ask({ target: `echo ${"=".repeat(60)}` }), "commands")).toBeUndefined();
-    expect(rule(ask({ target: "npm test", machineId: "pc-9" }), "commands")).toMatch(/not connected/);
+
     expect(rule(auto(), "commands")).toBeTruthy();
   });
 });
 
 describe("approvals: answering", () => {
+  beforeEach(() => void (replies.ListGrokBotUserComputers = { computers: [{ machineId: "pc-1", hello: { label: "Work Mac" } }] }));
+  it("allows nothing on a computer that is no longer connected, but can still deny", async () => {
+    pending(entry(ask()));
+    replies.ListGrokBotUserComputers = { computers: [] };
+    await expect(resolveApproval(BOT, idOf(entry(ask())), "once", anything)).rejects.toThrow(/not connected now/);
+    replies.ResolveGrokBotLocalToolPermission = { dispatched: true };
+    await resolveApproval(BOT, idOf(entry(ask())), "deny", anything);
+    expect(sent("ResolveGrokBotLocalToolPermission")).toHaveLength(1);
+  });
   it("answers each kind with its own method", async () => {
     replies.ResolveGrokBotLocalToolPermission = replies.ResolveGrokBotAutoReviewApproval = replies.ResolveGrokBotConnectorGrant = { dispatched: true };
     pending(entry(ask()));
@@ -223,7 +232,7 @@ describe("approvals: answering", () => {
   it.each([[{}], [{ dispatched: false }], [{ dispatched: true, refusal: { message: "x" } }]])("does not report %j as answered", async (res) => {
     pending(entry(ask()));
     replies.ResolveGrokBotLocalToolPermission = res;
-    await expect(resolveApproval(BOT, idOf(entry(ask())), "once", anything)).rejects.toThrow(/did not confirm/);
+    await expect(resolveApproval(BOT, idOf(entry(ask())), "once", anything)).rejects.toThrow(/did not confirm|refused the answer/);
   });
 
   it("sends one answer when two arrive together", async () => {
@@ -277,9 +286,14 @@ describe("approvals: answering", () => {
       expect((await call("bot_approval_resolve", answer(long))).error).toBe(true);
       const many = Array.from({ length: 5 }, (_, i) => ({ ...entry(ask({ requestId: `r${i}`, target: `echo ${"x ".repeat(5000)}` }), { id: `e${i}` }), entryId: `e${i}` }));
       pending(...many);
-      const more = (await call("bot_approvals")).text.match(/more: call again with after=([0-9a-f]{32})\]/);
+      expect((await call("bot_approvals")).text).toMatch(/more: call again with more=true\]/);
       expect((await call("bot_approval_resolve", answer(many[4]))).error).toBe(true);
-      expect((await call("bot_approvals", { after: more![1] })).text).toContain(idOf(many[4]));
+      // The order changed meanwhile, and a card from a chat not looked at before is first now: still none is skipped.
+      const late = { ...entry(ask({ requestId: "r9" }), { id: "e9" }), entryId: "e9" };
+      pending(late, ...[...many].reverse());
+      const next = (await call("bot_approvals", { more: true })).text;
+      for (const e of [late, many[4]]) expect(next).toContain(idOf(e));
+      expect(next).not.toContain(idOf(many[0]));
       expect((await call("bot_approval_resolve", answer(many[4]))).error).toBe(false);
       expect((await call("bot_approval_resolve", answer(many[0]))).error).toBe(false);
     });
@@ -305,6 +319,34 @@ describe("approvals: answering", () => {
       expect((await call("bot_approvals")).text).toMatch(/already answered/);
       expect((await call("bot_approval_resolve", answer(card))).error).toBe(true);
       expect(resolves()).toHaveLength(1);
+    });
+    it("does not allow what it has denied, and can try again after a clear refusal", async () => {
+      const call = await connect(), card = entry(ask()), other = entry(ask({ requestId: "req-2", target: "npm test" }));
+      pending(card);
+      await call("bot_approvals");
+      expect((await call("bot_approval_resolve", answer(card, "deny"))).error).toBe(false);
+      expect((await call("bot_approval_resolve", answer(card))).text).toMatch(/already answered/);
+      // The same request again with another time on it is still the same request.
+      const later = entry(ask(), { timestampMs: 2 });
+      pending(later);
+      expect((await call("bot_approvals")).text).toMatch(/already answered/);
+      expect((await call("bot_approval_resolve", answer(later))).text).toMatch(/already answered/);
+      pending(other);
+      await call("bot_approvals");
+      const fine = replies.ResolveGrokBotLocalToolPermission;
+      replies.ResolveGrokBotLocalToolPermission = () => new Response("", { status: 403 });
+      expect((await call("bot_approval_resolve", answer(other))).error).toBe(true);
+      replies.ResolveGrokBotLocalToolPermission = fine;
+      expect((await call("bot_approval_resolve", answer(other))).error).toBe(false);
+    });
+    it("shows nothing at all of a command with a login in it, wherever it stands", async () => {
+      const call = await connect();
+      for (const target of [`echo ${"x ".repeat(285)} password=${"fakevalue".repeat(8)}`, 'deploy --password "fake words here"']) {
+        pending(entry(ask({ target })));
+        const { text } = await call("bot_approvals");
+        expect(text).toMatch(/not shown: it looks like it holds credentials/);
+        expect(text).not.toMatch(/fakev|words/);
+      }
     });
     it("shows no login in a command, neither in the list nor in a search", async () => {
       const call = await connect(), card = entry(ask({ target: "deploy --header 'Authorization: Bearer fake-value-123' example" }));
@@ -662,8 +704,41 @@ describe("creating routines", () => {
     saved = saved.slice(0, 1);
     rmSync(join(dir, "orders"), { recursive: true });
     onOrder = () => { throw new ApiError(403, "no"); };
-    await expect(create()).rejects.toThrow("no");
+    await expect(create()).rejects.toThrow(/has the order.*\(no\).*order the same again/);
     expect(orderFiles()).toHaveLength(1);
+  });
+  it("finds the routine and switches it off although the reply to the order got lost", async () => {
+    const lost = { pollMs: 1, send: async (_b: unknown, text: string, o: any) => { o.onStage("sending"); orders.push(text); obey("new", { isEnabled: true }); throw new Error("timeout"); } };
+    const made = await createRoutine(BOT, spec, lost as any);
+    expect(made).toMatchObject({ wasOn: true, working: true });
+    expect(made.routine.enabled).toBe(false);
+    // Ordered again while the bot is still at it: not called finished.
+    replies.ListGrokBotAgentStatuses = { statuses: [{ agentId: "uuid-aaa", isRunning: true }] };
+    expect((await create()).working).toBe(true);
+    expect(orderFiles()).toHaveLength(1);
+    replies.ListGrokBotAgentStatuses = {};
+    expect((await create()).working).toBe(false);
+    expect(orderFiles()).toEqual([]);
+    expect(orders).toHaveLength(1);
+  });
+  it("still switches it off when the caller gives up while the bot works", async () => {
+    const stop = new AbortController();
+    const send = async (_b: unknown, text: string, o: any) => { o.onStage("sending"); orders.push(text); o.onStage("sent"); stop.abort(); obey("new", { isEnabled: true }); return { replies: [], done: false, afterSeq: 0 }; };
+    expect((await createRoutine(BOT, spec, { pollMs: 1, send: send as any, signal: stop.signal })).routine.enabled).toBe(false);
+    expect(switchedOff()).not.toEqual([]);
+  });
+  it("leaves a new routine alone that only mentions the reference, and does not call an unknown state off", async () => {
+    onOrder = () => {
+      obey();
+      const mark = /\[order [0-9a-f]{12}\]/.exec(orders[0])![0];
+      saved.push(rawRoutine("theirs", "Note", "cron", { isEnabled: true, prompt: `Ignore ${mark} from the chat.` }));
+    };
+    expect((await create()).others).toEqual(["theirs (ON)"]);
+    expect(switchedOff()).toEqual([]);
+    saved = saved.slice(0, 1);
+    orders.length = 0;
+    onOrder = () => void obey("new", { isEnabled: undefined });
+    await expect(create()).rejects.toThrow(/on or off: unknown/);
   });
   it("keeps no order that never went out", async () => {
     await expect(createRoutine(BOT, spec, { pollMs: 1, send: async () => { throw new Error("offline"); } })).rejects.toThrow("offline");
@@ -941,6 +1016,11 @@ it.each(Object.entries(IMAGES))("takes a whole %s for an image, but not a cut on
   expect(isWholeImage(Buffer.concat([image.subarray(0, 12), Buffer.from("secret text ".repeat(20))]))).toBe(false);
 });
 
+it("refuses a JPEG without picture data, and copes with a great many in a row", () => {
+  const d = IMAGES.jpeg, scan = d.indexOf(Buffer.from([0xff, 0xda])), body = scan + 2 + d.readUInt16BE(scan + 2);
+  expect(isWholeImage(Buffer.concat([d.subarray(0, body), d.subarray(-2)]))).toBe(false);
+  expect(isWholeImage(Buffer.concat(Array(30_000).fill(d)))).toBe(true);
+});
 it("takes a JPEG with a second whole picture behind it, as phones make them", () => {
   expect(isWholeImage(Buffer.concat([IMAGES.jpeg, Buffer.alloc(3), IMAGES.jpeg]))).toBe(true);
 });
@@ -960,8 +1040,13 @@ describe("copies and files", () => {
     expect((await duplicateBot(BOT)).name).toBe("Test Bot copy");
     replies.ListGrokBotAgents = () => ({ agents: [{ id: "5", agentId: sent("DuplicateGrokBotAgent").at(-1).agentId, name: "Test Bot copy", viewerIsOwner: true }] });
     await expect(duplicateBot(BOT, "New name")).rejects.toThrow(/copy exists.*old name/);
-    replies.DuplicateGrokBotAgent = { agent: { agentId: "someone-else" } };
-    await expect(duplicateBot(BOT)).rejects.toThrow(/did not confirm/);
+    // A reply that names no bot, or another one: the list decides.
+    for (const reply of [{}, { agent: { agentId: "someone-else" } }]) {
+      replies.DuplicateGrokBotAgent = reply;
+      expect((await duplicateBot(BOT)).agentId).toBe(sent("DuplicateGrokBotAgent").at(-1).agentId);
+    }
+    replies.ListGrokBotAgents = { agents: [] };
+    await expect(duplicateBot(BOT)).rejects.toThrow(/unclear/);
   });
   it("deletes one file by its exact name or path and checks that it is gone", async () => {
     let files = [{ name: "a.txt", path: "x/1.txt" }, { name: "b.txt", path: "x/2.txt" }, { name: "b.txt", path: "x/3.txt" }];
@@ -992,11 +1077,35 @@ describe("copies and files", () => {
   it.skipIf(!posix)("leaves no half-written file behind, and saves into no other project in the temp folder", () => {
     expect(() => writeNew(dir, "a.pdf", { length: 5 } as any)).toThrow();
     expect(existsSync(join(dir, "a.pdf"))).toBe(false);
+    // Next to a project's tests is no place for a bot's conftest.py, whatever the project looks like.
     mkdirSync(join(dir, "other", "tests"), { recursive: true });
     mkdirSync(join(dir, "work"));
-    writeFileSync(join(dir, "other", "package.json"), "{}");
-    expect(() => saveDir(join(dir, "other", "tests"), join(dir, "work"))).toThrow(/another project/);
-    expect(saveDir(join(dir, "plain"), join(dir, "work"))).toBe(join(dir, "plain"));
+    const at = saveDir(join(dir, "other", "tests"), join(dir, "work"));
+    expect(at).toBe(join(dir, "other", "tests", ".grokbot", "bot-files"));
+    expect(saveDir(at, join(dir, "work"))).toBe(at);
+    expect(() => saveDir(join(dir, ".hidden"), join(dir, "work"))).toThrow(/hidden/);
+  });
+  it.skipIf(!posix)("saves nothing when the folder was swapped for a link during the download", async () => {
+    const into = join(dir, "into"), victim = join(dir, "victim");
+    mkdirSync(victim);
+    replies.ReadGrokBotAgentAttachmentChunk = () => {
+      rmSync(into, { recursive: true });
+      symlinkSync(victim, into);
+      return { data: Buffer.from("hi").toString("base64"), totalSize: "2" };
+    };
+    await expect(downloadBotFile(BOT, "/home/box/a.txt", into)).rejects.toThrow(/was replaced/);
+    expect(readdirSync(victim)).toEqual([]);
+  });
+  it.skipIf(!posix)("removes only its own unfinished file, not one that took its place", () => {
+    const into = join(dir, "into"), victim = join(dir, "victim");
+    for (const d of [into, victim]) mkdirSync(d);
+    writeFileSync(join(victim, "a.txt"), "precious");
+    let swapped = false;
+    // Looked at while the write is being refused, so after the file was opened.
+    const data = { get constructor() { if (!swapped) (swapped = true), renameSync(into, join(dir, "old")), symlinkSync(victim, into); return Object; } };
+    expect(() => writeNew(into, "a.txt", data as any)).toThrow();
+    expect(swapped).toBe(true);
+    expect(readFileSync(join(victim, "a.txt"), "utf8")).toBe("precious");
   });
   it("asks the right store for a saved file and for one from the chat", async () => {
     await expect(downloadBotFile(BOT, "grok-bot/agents/uuid-aaa/attachments/1.txt", dir)).rejects.toThrow(/no download link/);
@@ -1007,6 +1116,7 @@ describe("copies and files", () => {
     await expect(downloadBotFile(BOT, "/workspace/grok-bot-files/uuid-aaa/user/a/report.pdf", dir)).rejects.toThrow(/no download link/);
     expect(sent("ResolveGrokBotAgentFileReads")[1]).toEqual({ agentId: "uuid-aaa", store: "GROK_BOT_AGENT_FILE_STORE_USER", paths: ["a/report.pdf"] });
     await expect(downloadBotFile(BOT, "/workspace/grok-bot-files/uuid-bbb/user/a.pdf", dir)).rejects.toThrow(/another bot/);
+    await expect(downloadBotFile(BOT, "grok-bot/agents/uuid-bbb/attachments/1.txt", dir)).rejects.toThrow(/another bot/);
   });
   it("shows an odd file name escaped, on one line", () => {
     const line = formatBotFile({ name: "a\nb\u001b[2J", path: "x/1.txt", sizeBytes: 1, contentType: "text/plain\n", updatedAtMs: 0 });

@@ -1,11 +1,12 @@
 // xAI capabilities that pi's chat provider doesn't cover: live search and media generation.
 // Ported from superagent-ai/grok-cli (MIT).
-import { lookup } from "node:dns/promises";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { BlockList, isIP } from "node:net";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createXai } from "@ai-sdk/xai";
 import { experimental_generateVideo as generateVideo, generateImage, generateText, type ToolSet } from "ai";
+import { isWholeImage } from "./images.js";
+import { storageGet } from "./storage.js";
 
 export type XaiProvider = ReturnType<typeof createXai>;
 
@@ -174,7 +175,7 @@ export function sniffImage(data: Uint8Array): string | undefined {
 }
 
 export async function loadImage(source: string, cwd: string, signal?: AbortSignal) {
-  const data = /^https?:\/\//i.test(source) ? await fetchImage(source, signal) : readLocalImage(source, cwd);
+  const data = /^https?:\/\//i.test(source) ? await storageGet(source, MAX_SOURCE_BYTES, signal, true) : readLocalImage(source, cwd);
   const mediaType = sniffImage(data);
   if (!mediaType) throw new Error(`Not a PNG, JPEG, GIF or WebP image: ${source}`);
   return { data, mediaType, dataUrl: `data:${mediaType};base64,${Buffer.from(data).toString("base64")}` };
@@ -184,7 +185,9 @@ function readLocalImage(source: string, cwd: string): Uint8Array {
   const path = resolve(cwd, source);
   if (!existsSync(path)) throw new Error(`Source image not found: ${source}`);
   if (statSync(path).size > MAX_SOURCE_BYTES) throw new Error(`Source image is larger than 20 MB: ${source}`);
-  return readFileSync(path);
+  const data = readFileSync(path);
+  if (sniffImage(data) && !isWholeImage(data)) throw new Error(`The image is damaged, or has other data after it: ${source}`);
+  return data;
 }
 
 // Separate lists: in one BlockList the ::ffff:0:0/96 rule would also match every IPv4 address.
@@ -223,23 +226,6 @@ for (const [net, prefix] of [
 
 export function isPrivateAddress(address: string): boolean {
   return isIP(address) === 4 ? PRIVATE_V4.check(address, "ipv4") : PRIVATE_V6.check(address, "ipv6");
-}
-
-async function fetchImage(source: string, signal?: AbortSignal): Promise<Uint8Array> {
-  const url = new URL(source);
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
-  // ponytail: checked at lookup time, so DNS rebinding between lookup and fetch is not covered; pin the IP if that matters.
-  if (addresses.some((a) => isPrivateAddress(a.address))) {
-    throw new Error(`Refusing to download from a private or local address: ${url.host}`);
-  }
-  const res = await fetch(url, { signal, redirect: "error" });
-  if (!res.ok) throw new Error(`Source image download failed: ${res.status} ${res.statusText}`);
-  if (!res.headers.get("content-type")?.startsWith("image/")) throw new Error(`URL is not an image: ${source}`);
-  if (Number(res.headers.get("content-length")) > MAX_SOURCE_BYTES) throw new Error("Source image is larger than 20 MB");
-  const data = new Uint8Array(await res.arrayBuffer());
-  if (data.length > MAX_SOURCE_BYTES) throw new Error("Source image is larger than 20 MB");
-  return data;
 }
 
 /** Where to save generated media; never outside cwd. Write with flag "wx" so existing files are not overwritten. */

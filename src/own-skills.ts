@@ -23,6 +23,8 @@ export interface OwnSkill {
 
 export async function listOwnSkills(bot: Bot, signal?: AbortSignal): Promise<OwnSkill[]> {
   const res = await rpc<{ skills?: unknown }>("ListGrokBotAgentBotSkills", { agentId: bot.agentId }, signal);
+  // A list cut short could hide the very skill that is looked for.
+  if (Array.isArray(res.skills) && res.skills.length > 500) throw new Error("The bot has too many skills to list them all here; see the app.");
   return rows(res.skills, "skills", 500).map((s) => {
     const by = record(s.changed ?? s.added), text = (v: unknown) => (typeof v === "string" ? v : "");
     return {

@@ -4,7 +4,7 @@
 // reply can't point the client at localhost or the local network. The connection goes to the very address that was
 // checked: the name is not looked up a second time.
 import { lookup } from "node:dns/promises";
-import type { IncomingMessage } from "node:http";
+import { request as plainRequest, type IncomingMessage } from "node:http";
 import { request } from "node:https";
 import { isIP } from "node:net";
 
@@ -18,17 +18,17 @@ const withSignal = <T>(work: Promise<T>, signal: AbortSignal): Promise<T> =>
   });
 
 /** Sends one request and returns the reply, whatever its status. The caller reads or drains the body. */
-export async function storageRequest(method: "GET" | "PUT", raw: string, headers: Record<string, string> = {}, data?: Buffer, signal?: AbortSignal): Promise<IncomingMessage> {
+export async function storageRequest(method: "GET" | "PUT", raw: string, headers: Record<string, string> = {}, data?: Buffer, signal?: AbortSignal, allowHttp = false): Promise<IncomingMessage> {
   const url = new URL(raw);
-  if (url.protocol !== "https:" || url.username || url.password) throw new Error("Refusing a storage URL that is not plain HTTPS.");
+  if (!(url.protocol === "https:" || (allowHttp && url.protocol === "http:")) || url.username || url.password) throw new Error(`Refusing a URL that is not plain ${allowHttp ? "HTTP or HTTPS" : "HTTPS"}.`);
   const timeout = AbortSignal.timeout(120_000), limit = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const host = url.hostname.replace(/^\[|\]$/g, "");
   const addresses = isIP(host) ? [{ address: host, family: isIP(host) }] : await withSignal(lookup(host, { all: true }), limit);
   // Lazy: xai.js pulls in the AI SDK, which the bot commands otherwise never load.
   const { isPrivateAddress } = await import("./xai.js");
-  if (!addresses.length || addresses.some((a) => isPrivateAddress(a.address))) throw new Error(`Refusing a storage URL on a private or local address: ${url.host}`);
+  if (!addresses.length || addresses.some((a) => isPrivateAddress(a.address))) throw new Error(`Refusing a URL on a private or local address: ${url.host}`);
   return new Promise((done, fail) => {
-    const req = request(
+    const req = (url.protocol === "http:" ? plainRequest : request)(
       url,
       {
         method,
@@ -54,12 +54,14 @@ export async function storagePut(url: string, headers: Record<string, string>, d
   if (status < 200 || status > 299) throw new Error(`Upload of ${what} failed (${status})`);
 }
 
-/** Downloads at most `max` bytes. */
-export async function storageGet(url: string, max: number, signal?: AbortSignal): Promise<Buffer> {
-  const res = await storageRequest("GET", url, {}, undefined, signal);
+/** Downloads at most `max` bytes. `image` is for a picture from anywhere on the web: plain HTTP will do, but it must be one. */
+export async function storageGet(url: string, max: number, signal?: AbortSignal, image = false): Promise<Buffer> {
+  const res = await storageRequest("GET", url, image ? { "user-agent": "grokbot-cli", accept: "image/*", "accept-encoding": "identity" } : {}, undefined, signal, image);
   const tooBig = () => new Error(`The file is larger than ${max / 1024 / 1024} MB.`);
   try {
     if (res.statusCode !== 200) throw new Error(`Download failed (${res.statusCode})`);
+    if (image && !res.headers["content-type"]?.startsWith("image/")) throw new Error(`URL is not an image: ${url}`);
+    if (image && !/^(identity)?$/i.test(res.headers["content-encoding"] ?? "")) throw new Error(`The server only sends that image compressed; download it first: ${url}`);
     if (Number(res.headers["content-length"]) > max) throw tooBig();
     const parts: Buffer[] = [];
     let size = 0;

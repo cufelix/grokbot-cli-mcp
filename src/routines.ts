@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { accountId, API, ApiError, rpc, sendToBot, type Bot, type BotRun } from "./bots.js";
+import { accountId, API, ApiError, botStatus, rpc, sendToBot, type Bot, type BotRun } from "./bots.js";
 import { describeAutomation, findAutomation, LIMITS, needManager, setAutomationEnabled, toAutomation, type Automation } from "./automations.js";
 import { clean, cleanId, privateDir, record, reply, rows, safe, untrusted, withLock, WRITE, writeTarget } from "./kit.js";
 import { openRegularFile, requirePosixInbox } from "./local-files.js";
@@ -124,15 +124,17 @@ export async function createRoutine(bot: Bot, spec: RoutineSpec, options: { sign
     const ref = earlier?.order === same ? earlier.ref : randomUUID().replaceAll("-", "").slice(0, 12);
     // Routines from before the order are never ours, whatever their text says.
     const known = new Set(earlier?.order === same ? earlier.known : before.map((s) => s.routine.id)), wereOn = new Set<string>();
-    const ours = (s: Saved) => s.prompt.includes(refLine(ref)) && !known.has(s.routine.id);
+    // The reference on a line of its own, or at the end (a bot may run lines together); a text that only mentions it is not ours.
+    const marked = (text: string) => text.split("\n").some((l) => l.trim() === refLine(ref)) || text.trimEnd().endsWith(refLine(ref));
+    const ours = (s: Saved) => marked(oneText(s.prompt)) && !known.has(s.routine.id);
     // A record too big for toAutomation has no triggers there, so it never counts as saved as ordered.
-    const asOrdered = (s: Saved) => ours(s) && s.name.trim() === name && oneText(s.prompt) === `${prompt}\n\n${refLine(ref)}` && onlyTrigger(s.routine, spec.trigger);
-    const names = (list: Saved[]) => list.slice(0, 10).map((s) => `${s.routine.id} (${s.routine.enabled ? "ON" : "off"})`);
-    const look = async (): Promise<Saved[]> => {
-      const all = await savedRoutines(bot, signal);
+    const asOrdered = (s: Saved) => ours(s) && s.name.trim() === name && oneText(s.prompt) === `${prompt}\n\n${refLine(ref)}` && onlyTrigger(s.routine, spec.trigger) && s.routine.stateKnown && !s.routine.enabled;
+    const names = (list: Saved[]) => list.slice(0, 10).map((s) => `${s.routine.id} (${s.routine.enabled ? "ON" : s.routine.stateKnown ? "off" : "on or off: unknown"})`);
+    const look = async (by = signal): Promise<Saved[]> => {
+      const all = await savedRoutines(bot, by);
       for (const s of all.filter((x) => ours(x) && x.routine.enabled)) {
         wereOn.add(s.routine.id);
-        s.routine = await setAutomationEnabled(s.routine, false, signal);
+        s.routine = await setAutomationEnabled(s.routine, false, by);
       }
       return all;
     };
@@ -146,7 +148,9 @@ export async function createRoutine(bot: Bot, spec: RoutineSpec, options: { sign
     };
 
     if (earlier?.order === same) {
-      const late = finish(await look());
+      // Asked first: a routine seen after the bot stopped is final.
+      const busy = await botStatus(bot, signal).then((s) => s.running, () => true);
+      const late = finish(await look(), busy);
       if (late) return late;
     }
     if (before.some((s) => s.name.trim().toLowerCase() === name.toLowerCase())) throw new Error(`The bot already has a routine called "${name}". Nothing was sent.`);
@@ -166,8 +170,24 @@ export async function createRoutine(bot: Bot, spec: RoutineSpec, options: { sign
       run = await (options.send ?? sendToBot)(bot, routineOrder(spec, ref), { signal, timeoutMs: 5 * 60_000, onStage: (s) => (stage = s) });
     } catch (err) {
       // Forget the order only when it certainly never reached the bot.
-      if (!stage || (stage === "sending" && err instanceof ApiError && err.refused)) rmSync(file, { force: true });
-      throw err;
+      if (!stage || (stage === "sending" && err instanceof ApiError && err.refused)) {
+        rmSync(file, { force: true });
+        throw err;
+      }
+      // The bot may be saving it right now, perhaps switched on: look for a while, also when the caller has given up.
+      working = false;
+      await watch;
+      for (let i = 0; i < 4; i++) {
+        await new Promise((r) => setTimeout(r, pollMs));
+        const made = await look(AbortSignal.timeout(30_000)).then((all) => finish(all, true), () => undefined);
+        if (made && !signal?.aborted) return made;
+        if (made) break;
+      }
+      throw new Error(
+        `${stage === "sent" ? "The bot has the order" : "The bot may have the order"}, but the client lost touch with it (${err instanceof Error ? err.message : "unknown error"}). ` +
+          "If it saves the routine switched on, the routine STAYS ON until then: order the same again in a minute. That looks for the routine first, switches it off if needed, and sends nothing twice.",
+        { cause: err },
+      );
     } finally {
       working = false;
       await watch;
@@ -175,7 +195,8 @@ export async function createRoutine(bot: Bot, spec: RoutineSpec, options: { sign
     let all: Saved[] = [];
     for (let i = 0; i < 4; i++) {
       if (i) await new Promise((r) => setTimeout(r, pollMs));
-      all = await look();
+      // Also when the caller has given up: what the bot just saved may be switched on.
+      all = await look(AbortSignal.timeout(30_000));
       const made = finish(all, !run.done);
       if (made) return made;
     }
@@ -184,7 +205,7 @@ export async function createRoutine(bot: Bot, spec: RoutineSpec, options: { sign
     const again = run.done ? "" : " The order may still be carried out; ordering the same again will look for it first.";
     const mine = all.filter(ours), rest = all.filter((s) => !ours(s) && !known.has(s.routine.id));
     const also = rest.length ? ` Also new on this bot, and left alone: ${names(rest).join(", ")}.` : "";
-    if (mine.length) throw new Error(`The bot saved the order differently than asked: ${names(mine).join(", ")}. It is switched off; look at it, then fix or delete it.${also}`);
+    if (mine.length) throw new Error(`The bot saved the order differently than asked: ${names(mine).join(", ")}. Look at it, then fix or delete it.${also}`);
     if (run.blocked) throw new Error(`The bot is waiting for your ${run.blocked}; no routine was created yet.${again}${also}`);
     throw new Error(`The bot created no routine${run.done ? "" : " yet; it is still working"}. Its answer is in its chat (\`grokbot bot read\`).${again}${also}`);
   }, signal);

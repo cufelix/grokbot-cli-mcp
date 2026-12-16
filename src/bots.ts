@@ -3,7 +3,7 @@
 // Cursor login, so messages and replies show up in the app. It can break whenever the app's API changes.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { storageGet, storagePut } from "./storage.js";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
@@ -182,8 +182,10 @@ async function readCapped(res: Response, max: number, strict = true): Promise<st
 
 /** Values that look like secrets: after a word such as "Bearer" or "password", or a long run of letters and digits. */
 const SECRETS: [RegExp, string][] = [
+  // A quoted value whole, spaces and all; an open quote up to the end.
+  [/\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|cookie)(["']?\s*[=:]\s*|\s+)(["'])(?:\\[^]|(?!\3)[^\\])+\3?/gi, "$1$2$3[hidden]$3"],
   [/\b(bearer|basic)\s+[^\s"']{4,}/gi, "$1 [hidden]"],
-  [/\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|cookie)(["']?\s*[=:]\s*["']?|\s+["']?)(?!(?:bearer|basic) )[^\s"']{4,}/gi, "$1$2[hidden]"],
+  [/\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|cookie)(["']?\s*[=:]\s*["']?|\s+["']?)(?!(?:bearer|basic) |\[hidden\])(?:\\[^]|[^\s"'\\]){4,}/gi, "$1$2[hidden]"],
   [/(https?:\/\/[^\s/:@"']*:)[^\s/@"']+@/gi, "$1[hidden]@"],
   [/(?=[A-Za-z0-9_\-+=]*\d)(?=[A-Za-z0-9_\-+=]*[A-Za-z])[A-Za-z0-9_\-+=]{32,}/g, "[hidden]"],
 ];
@@ -309,7 +311,7 @@ const MAX_UPLOAD = 100 * 1024 * 1024;
 export function safeName(name: string): string {
   return (
     basename(name.replace(/\\/g, "/"))
-      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "")
       .replace(/^\.+/, "")
       .slice(0, 200) || "file"
   );
@@ -318,10 +320,15 @@ export function safeName(name: string): string {
 /** Writes data as a new file in dir, never over an existing one (or through a symlink): name, name-2, name-3... */
 export function writeNew(dir: string, name: string, data: Uint8Array): string {
   mkdirSync(dir, { recursive: true });
+  // The folder's real place, held on to: if it turns into a link on the way, nothing is written.
+  return writeNewIn(realpathSync(dir), dir, name, data);
+}
+
+function writeNewIn(real: string, dir: string, name: string, data: Uint8Array): string {
   const ext = extname(name);
   const stem = name.slice(0, name.length - ext.length) || "file";
   for (let n = 1; n < 1000; n++) {
-    const target = join(dir, n === 1 ? `${stem}${ext}` : `${stem}-${n}${ext}`);
+    const file = n === 1 ? `${stem}${ext}` : `${stem}-${n}${ext}`, target = join(real, file);
     let fd: number;
     try {
       fd = openSync(target, "wx", 0o600);
@@ -330,17 +337,20 @@ export function writeNew(dir: string, name: string, data: Uint8Array): string {
       continue;
     }
     try {
+      if (realpathSync(real) !== real || realpathSync(dir) !== real) throw new Error(`${dir} was replaced while the file was on its way; nothing was saved.`);
       writeFileSync(fd, data);
       closeSync(fd);
-      return target;
+      return join(dir, file);
     } catch (err) {
-      // Half a file under the real name would pass for the whole one.
+      // Half a file under the real name would pass for the whole one. But only the file made here is removed: the path may
+      // lead to another one by now.
       try {
+        const made = fstatSync(fd), there = lstatSync(target);
+        if (made.dev === there.dev && made.ino === there.ino) unlinkSync(target);
         closeSync(fd);
       } catch {
-        // already closed
+        // gone already, or closed
       }
-      unlinkSync(target);
       throw err;
     }
   }
@@ -374,9 +384,18 @@ async function readChunks(path: string, signal?: AbortSignal): Promise<Buffer> {
  * overwriting) and returns its local path. Uses the signed URL the app would use, else reads it through the API.
  */
 export async function downloadBotFile(bot: Bot, path: string, dir: string, name?: string, signal?: AbortSignal): Promise<string> {
+  return (await downloadBotFileData(bot, path, dir, name, signal)).path;
+}
+
+/** The same, with the bytes that were saved: reading them back from the path could give another file's. */
+export async function downloadBotFileData(bot: Bot, path: string, dir: string, name?: string, signal?: AbortSignal): Promise<{ path: string; data: Buffer }> {
+  const into = resolve(dir);
+  mkdirSync(into, { recursive: true });
+  const real = realpathSync(into);
   // Files saved for good (the Files tab) live in another store than what was sent in the chat.
   const alias = /^\/workspace\/grok-bot-files\/([^/]+)\/(bot|user)\/(.+)$/.exec(path);
-  if (alias && alias[1] !== bot.agentId) throw new Error("That path belongs to another bot.");
+  const owner = alias?.[1] ?? /^grok-bot\/agents\/([^/]+)\//.exec(path)?.[1];
+  if (owner && owner !== bot.agentId) throw new Error("That path belongs to another bot.");
   const saved = Boolean(alias) || path.startsWith("grok-bot/"), wanted = alias?.[3] ?? path;
   const { reads = [] } = await rpc<{ reads?: { path: string; url?: string }[] }>(
     saved ? "ResolveGrokBotAgentFileReads" : "ResolveGrokBotAttachmentReads",
@@ -386,7 +405,7 @@ export async function downloadBotFile(bot: Bot, path: string, dir: string, name?
   const url = reads.find((r) => r.path === wanted)?.url;
   if (saved && !url) throw new Error("The app gave no download link for that saved file; check its path with `grokbot bot files`.");
   const data = url ? await storageGet(url, MAX_DOWNLOAD, signal) : await readChunks(path, signal);
-  return writeNew(resolve(dir), safeName(name || path), data);
+  return { path: writeNewIn(real, into, safeName(name || path), data), data };
 }
 
 /** A local file that was already read (and checked): these bytes are sent, whatever happens to the path afterwards. */
@@ -562,8 +581,8 @@ async function pageBack(bot: Bot, stop: (raw: RawEntry[]) => boolean, signal?: A
   throw new Error(`The chat has more than ${MAX_PAGES * PAGE} entries to go through; read it in the Grok Bot app.`);
 }
 
-export async function readBot(bot: Bot, limit = 20): Promise<BotEntry[]> {
-  return parseEntries(await pageBack(bot, (raw) => parseEntries(raw).length >= limit)).slice(-limit);
+export async function readBot(bot: Bot, limit = 20, signal?: AbortSignal): Promise<BotEntry[]> {
+  return parseEntries(await pageBack(bot, (raw) => parseEntries(raw).length >= limit, signal)).slice(-limit);
 }
 
 /** Every message after seq. */
@@ -675,12 +694,16 @@ export async function sendToBot(bot: Bot, text: string, opts: SendOptions = {}):
     },
     signal,
   );
-  // 409: refused for certain, like an HTTP refusal.
-  if (!res.dispatched) throw new ApiError(409, `The bot did not accept the message${res.refusal ? `: ${JSON.stringify(res.refusal)}` : "."}`);
+  // 409: refused for certain, like an HTTP refusal. A reply that says neither leaves it open.
+  if (res.refusal && res.dispatched !== true) throw new ApiError(409, `The bot did not accept the message: ${JSON.stringify(res.refusal)}`);
+  if (res.refusal || res.dispatched !== true) throw new Error("The app did not confirm the message; look at the bot's chat before sending it again.");
   opts.onStage?.("sent");
   if (opts.wait === false) return { replies: [], done: false, afterSeq: after };
   return waitForBot(bot, { ...opts, after, settledBefore });
 }
+
+/** Failed looks in a row that waitForBot puts up with. */
+const MAX_MISSES = 3;
 
 /**
  * Waits until the bot has finished working on the user's last message (or on what came after seq `after`): a turn
@@ -692,8 +715,28 @@ export async function waitForBot(
   opts: WaitOptions & { after?: number; settledBefore?: number } = {},
 ): Promise<BotRun> {
   if (opts.after !== undefined && (!Number.isSafeInteger(opts.after) || opts.after < 0)) throw new Error("after_seq must be a non-negative safe integer.");
-  const after = opts.after ?? (await readBot(bot, 30)).findLast((e) => e.from === "you")?.seq ?? 0;
   const settledBefore = opts.settledBefore ?? 0;
+  const within = (ms: number) => AbortSignal.any([AbortSignal.timeout(ms), ...(opts.signal ? [opts.signal] : [])]);
+  let misses = 0;
+  // Only for reads: one slow or failed look is no reason to leave a bot that is at work. A refusal stays a refusal.
+  const look = async <T>(limit: AbortSignal, work: (limit: AbortSignal) => Promise<T>): Promise<T | undefined> => {
+    try {
+      const found = await work(limit);
+      misses = 0;
+      return found;
+    } catch (err) {
+      if (limit.aborted || (err instanceof ApiError && err.refused) || ++misses > MAX_MISSES) throw err;
+      return undefined;
+    }
+  };
+  // Where to start has a time limit of its own: without it there is no cursor to hand back.
+  let start = opts.after;
+  for (const limit = within(60_000); start === undefined; ) {
+    const chat = await look(limit, (s) => readBot(bot, 30, s));
+    if (chat) start = chat.findLast((e) => e.from === "you")?.seq ?? 0;
+    else await sleep(3000, limit);
+  }
+  const after = start, pollSignal = within(opts.timeoutMs ?? 10 * 60_000);
   const replies: BotEntry[] = [];
   const mutable = (entry: BotEntry) => entry.streaming || entry.secretRequest?.pending || entry.approval?.status === "pending";
   const cursor = () => {
@@ -701,7 +744,6 @@ export async function waitForBot(
     if (pending.length) return Math.max(after, Math.min(...pending.map(entry => entry.seq)) - 1);
     return replies.reduce((seq, entry) => Math.max(seq, entry.seq), after);
   };
-  const pollSignal = AbortSignal.any([AbortSignal.timeout(opts.timeoutMs ?? 10 * 60_000), ...(opts.signal ? [opts.signal] : [])]);
   let idlePolls = 0;
   let activity = "";
   try {
@@ -709,8 +751,13 @@ export async function waitForBot(
       if (!first || opts.after !== undefined) await sleep(3000, pollSignal);
       if (pollSignal.aborted) break;
       // Checked before reading, so replies written just before the bot stopped are still collected.
-      const status = await botStatus(bot, pollSignal);
-      for (const e of (await entriesAfter(bot, after, pollSignal)).filter((e) => e.from === "bot")) {
+      const now = await look(pollSignal, async (s) => ({ status: await botStatus(bot, s), entries: await entriesAfter(bot, after, s) }));
+      if (!now) {
+        idlePolls = 0;
+        continue;
+      }
+      const { status } = now;
+      for (const e of now.entries.filter((e) => e.from === "bot")) {
         const i = replies.findIndex((r) => r.seq === e.seq);
         // Approvals are updated in place (pending -> allowed), so keep the latest version.
         if (i >= 0) replies[i] = e;
@@ -725,8 +772,8 @@ export async function waitForBot(
         // Keep a mutable pending entry within the next read window: its state can change without a new seq.
         return { replies, done: false, blocked: pendingSecret ? "secret" : "approval", afterSeq: cursor() };
       }
-      const now = status.running ? status.activity : "";
-      if (now && now !== activity) opts.onActivity?.((activity = now));
+      const doing = status.running ? status.activity : "";
+      if (doing && doing !== activity) opts.onActivity?.((activity = doing));
       // Three idle polls in a row: a bot can pause between its "on it" turn and the real work. A bot waiting for the
       // user's approval is not running either, but it isn't done.
       idlePolls = status.settledAtMs > settledBefore && !status.running && !replies.some(mutable) ? idlePolls + 1 : 0;

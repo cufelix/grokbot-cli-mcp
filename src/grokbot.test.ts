@@ -330,7 +330,7 @@ describe("outputPath", () => {
 });
 
 describe("untrusted tool arguments", () => {
-  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==", "base64");
 
   it("only accepts real images as local sources", async () => {
     const cwd = tmp();
@@ -340,6 +340,8 @@ describe("untrusted tool arguments", () => {
     await expect(loadImage("id_rsa", cwd)).rejects.toThrow("Not a PNG, JPEG, GIF or WebP image");
     await expect(loadImage("cat.png", cwd)).rejects.toThrow("Not a PNG");
     expect((await loadImage("ok.bin", cwd)).mediaType).toBe("image/png");
+    writeFileSync(join(cwd, "more.png"), Buffer.concat([png, Buffer.from("secret text")]));
+    await expect(loadImage("more.png", cwd)).rejects.toThrow(/other data after it/);
     expect(sniffImage(Buffer.from("RIFF0000WEBPVP8 "))).toBe("image/webp");
   });
 
@@ -541,9 +543,9 @@ describe("Grok Bot app client", () => {
     expect(() => attachable(join(outside, ".ssh", "pic.png"), cwd)).toThrow(/hidden/);
   });
 
-  it("saves into the temp folder as asked, project files only under .grokbot/bot-files, never elsewhere", () => {
+  it("saves only under .grokbot/bot-files, in the working directory or the temp folder", () => {
     expect(saveDir("qa", tmp())).toMatch(/[\\/]\.grokbot[\\/]bot-files[\\/]qa$/);
-    expect(saveDir(join(tmp(), "shots"))).toMatch(/shots$/);
+    expect(saveDir(join(tmp(), "shots"))).toMatch(/shots[\\/]\.grokbot[\\/]bot-files$/);
     const project = mkdtempSync(join(process.cwd(), "grokbot-test-"));
     try {
       expect(saveDir(undefined, project)).toBe(join(project, ".grokbot", "bot-files"));
@@ -557,7 +559,7 @@ describe("Grok Bot app client", () => {
     const trap = tmp();
     const elsewhere = tmp();
     symlinkSync(elsewhere, join(trap, ".grokbot"));
-    expect(() => saveDir(undefined, trap)).toThrow(/outside the working directory/);
+    expect(() => saveDir(undefined, trap)).toThrow(/leads outside/);
     expect(existsSync(join(elsewhere, "bot-files"))).toBe(false);
     expect(() => saveDir(join(homedir(), "Library", "LaunchAgents"), tmp())).toThrow(/working directory/);
     expect(() => saveDir(".git/hooks", tmp())).toThrow(/hidden/);

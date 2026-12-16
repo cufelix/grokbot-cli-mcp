@@ -18,36 +18,46 @@ function isPng(d: Buffer): boolean {
   return false;
 }
 
-/**
- * Well-formed segments from start to end marker, with a frame header and picture data in between. After the end only zero
- * padding or further whole JPEGs (phones append a second picture) may follow.
- */
+/** One whole JPEG, or several in a row (phones append a second picture), with nothing but zero padding in between and after. */
 function isJpeg(d: Buffer): boolean {
-  if (d.length < 20 || d[0] !== 0xff || d[1] !== 0xd8) return false;
+  for (let at = 0; ; ) {
+    const end = jpegEnd(d, at);
+    if (end < 0) return false;
+    for (at = end; at < d.length && d[at] === 0; ) at++;
+    if (at === d.length) return true;
+  }
+}
+
+/** Where the JPEG that starts at `at` ends, or -1: well-formed segments, a frame header, and scans that hold picture data. */
+function jpegEnd(d: Buffer, at: number): number {
+  if (d[at] !== 0xff || d[at + 1] !== 0xd8) return -1;
   let frame = false, scan = false;
-  for (let at = 2; at + 2 <= d.length; ) {
-    if (d[at] !== 0xff) return false;
+  for (at += 2; at + 2 <= d.length; ) {
+    if (d[at] !== 0xff) return -1;
     const marker = d[at + 1];
     if (marker === 0xff) {
       at++;
       continue;
     }
-    if (marker === 0xd9) {
-      let next = at + 2;
-      while (next < d.length && d[next] === 0) next++;
-      return frame && scan && (next === d.length || isJpeg(d.subarray(next)));
-    }
-    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) frame = true;
-    if (at + 4 > d.length) return false;
+    if (marker === 0xd9) return frame && scan ? at + 2 : -1;
+    if (at + 4 > d.length) return -1;
     const size = d.readUInt16BE(at + 2);
-    if (size < 2) return false;
+    if (size < 2 || at + 2 + size > d.length) return -1;
+    const parts = (offset: number) => d[at + 4 + offset];
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      if (size < 8 || !parts(5) || size !== 8 + 3 * parts(5)) return -1;
+      frame = true;
+    }
+    if (marker === 0xda && (!frame || size < 6 || !parts(0) || size !== 6 + 2 * parts(0))) return -1;
     at += 2 + size;
     if (marker !== 0xda) continue;
-    scan = true;
     // Picture data runs to the next marker; ff00 is a data byte, d0 to d7 are restart points inside it.
+    const from = at;
     while (at + 1 < d.length && !(d[at] === 0xff && d[at + 1] !== 0 && !(d[at + 1] >= 0xd0 && d[at + 1] <= 0xd7))) at++;
+    if (at === from) return -1;
+    scan = true;
   }
-  return false;
+  return -1;
 }
 
 /** Header, blocks that add up, and the trailer as the last byte. */

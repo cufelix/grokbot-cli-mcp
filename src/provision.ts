@@ -8,26 +8,23 @@ import { clean, cleanId, done, enumName, needId, READ, record, reply, rows, runC
 import { updateBody, updateBot } from "./manage.js";
 import { storagePut } from "./storage.js";
 
-/** The new bot from a reply that must carry the id we asked for. */
-function confirmed(agent: unknown, agentId: string): Bot {
-  const a = record(agent);
-  if (a.agentId !== agentId) throw new Error("The app did not confirm the new bot; check `grokbot bot list` before trying again.");
-  return { agentId, name: clean(a.name, 100) };
-}
-
-/** Makes a bot under an id we chose. When the reply gets lost, the id tells whether the bot is there, so nobody makes a second. */
-async function making<T extends { agent?: unknown }>(agentId: string, work: () => Promise<T>): Promise<T | { agent: Bot; setupHandledByServer?: undefined }> {
+/**
+ * Makes a bot under an id we chose. When the reply gets lost or does not name that bot, the id tells whether the bot is
+ * there, so nobody makes a second.
+ */
+async function making<T extends { agent?: unknown }>(agentId: string, work: () => Promise<T>): Promise<{ bot: Bot; res?: T }> {
   try {
-    return await work();
+    const res = await work(), agent = record(res.agent);
+    if (agent.agentId === agentId) return { bot: { agentId, name: clean(agent.name, 100) }, res };
   } catch (err) {
     if (err instanceof ApiError && err.refused) throw err;
-    for (let i = 0; i < 4; i++) {
-      await new Promise((r) => setTimeout(r, landing.ms));
-      const agent = (await listBots().catch(() => [])).find((b) => b.agentId === agentId);
-      if (agent) return { agent };
-    }
-    throw new Error("It is unclear whether the app made the bot; check `grokbot bot list` before trying again.");
   }
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, landing.ms));
+    const bot = (await listBots().catch(() => [])).find((b) => b.agentId === agentId);
+    if (bot) return { bot: { agentId, name: clean(bot.name, 100) } };
+  }
+  throw new Error("It is unclear whether the app made the bot; check `grokbot bot list` before trying again.");
 }
 /** Pause between looks for a bot whose reply got lost (shorter in tests). */
 export const landing = { ms: 3000 };
@@ -37,8 +34,7 @@ export async function duplicateBot(source: Bot, name?: string, signal?: AbortSig
   // A bad name must be refused before there is a copy to name.
   if (name !== undefined) updateBody("0", { name });
   const agentId = randomUUID();
-  const { agent } = await making(agentId, () => rpc<{ agent?: unknown }>("DuplicateGrokBotAgent", { sourceAgentId: source.agentId, agentId }, signal, true));
-  const bot = confirmed(agent, agentId);
+  const { bot } = await making(agentId, () => rpc<{ agent?: unknown }>("DuplicateGrokBotAgent", { sourceAgentId: source.agentId, agentId }, signal, true));
   if (name === undefined) return bot;
   try {
     await updateBot(agentId, { name }, signal);
@@ -62,9 +58,9 @@ const SETUP_LEFT = "The app did not say that the template's setup is done: open 
 export async function botFromTemplate(shareId: string, signal?: AbortSignal): Promise<Bot & { setupLeft: boolean }> {
   const agentId = randomUUID();
   const share = needId(shareId, "template share id");
-  const res = await making(agentId, () => rpc<{ agent?: unknown; setupHandledByServer?: unknown }>("CreateGrokBotAgentFromTemplate", { shareId: share, agentId, setupDelegationSupported: true }, signal, true));
+  const { bot, res } = await making(agentId, () => rpc<{ agent?: unknown; setupHandledByServer?: unknown }>("CreateGrokBotAgentFromTemplate", { shareId: share, agentId, setupDelegationSupported: true }, signal, true));
   // Otherwise the app itself finishes the setup when it makes the bot; this client does not do that part.
-  return { ...confirmed(res.agent, agentId), setupLeft: res.setupHandledByServer !== true };
+  return { ...bot, setupLeft: res?.setupHandledByServer !== true };
 }
 
 const TYPES: Record<string, string> = {

@@ -14,7 +14,7 @@ npm run build
 npm run smoke
 ```
 
-The suite currently contains 339 test cases in nine files, with platform-specific inbox cases selected by OS.
+The suite is split over nine files, with platform-specific inbox cases selected by OS.
 It covers authorization and exact target selection,
 single-use inbox handling, metadata-only secret output, omitted protobuf repeated fields, malformed/incomplete
 responses, diagnostics uncertainty, response previews and incremental wait cursors. Cursor tests include pending
