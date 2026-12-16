@@ -114,6 +114,8 @@ describe("MCP server", () => {
       "automation_delete", "automation_run", "automation_set_enabled", "bot_delete", "bot_fresh_conversation",
       "bot_secret_delete", "bot_skill_make_private", "bot_skill_put", "bot_skill_remove", "bot_update",
       "vault_delete", "vault_form_delete",
+      "automation_create", "automation_webhook", "bot_clone", "bot_file_delete", "bot_file_put", "bot_mail_create_inbox", "bot_mcp_put",
+      "bot_plugin_change", "bot_skill_copy", "bot_skill_revert", "bot_task_done", "bot_tool_permissions_set",
     ];
     const names = async () => (await (await connect()).listTools()).tools.map((t) => t.name);
     expect((await names()).filter((n) => admin.includes(n))).toEqual([]);
@@ -126,18 +128,40 @@ describe("MCP server", () => {
     }
   });
 
+  it("offers answering permission requests only with its own switch", async () => {
+    const offered = async () => (await (await connect()).listTools()).tools.some((t) => t.name === "bot_approval_resolve");
+    expect(await offered()).toBe(false);
+    try {
+      vi.stubEnv("GROKBOT_MCP_ADMIN", "1");
+      expect(await offered()).toBe(false);
+      vi.stubEnv("GROKBOT_MCP_ADMIN", "");
+      for (const [value, on] of [["true", false], ["1", true], ["commands", true]] as const) {
+        vi.stubEnv("GROKBOT_MCP_APPROVALS", value);
+        expect(await offered(), value).toBe(on);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("exposes the Grok tools", async () => {
     const { tools } = await (await connect()).listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
       "automation_list",
       "automation_transcript",
+      "bot_activity",
+      "bot_approvals",
       "bot_computers",
       "bot_create",
       "bot_download",
       "bot_files",
       "bot_info",
       "bot_list",
+      "bot_mail",
+      "bot_own_skills",
+      "bot_plugins",
       "bot_read",
+      "bot_search",
       "bot_secret_put",
       "bot_secrets_list",
       "bot_send",
@@ -145,6 +169,7 @@ describe("MCP server", () => {
       "bot_status",
       "bot_stop",
       "bot_submit_secret",
+      "bot_templates",
       "bot_wait",
       "grok_agent",
       "grok_ask",

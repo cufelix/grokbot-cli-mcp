@@ -1,5 +1,5 @@
 {
-  "source": "Installed Grok Bot 1.0.3 app.asar, captured 2026-11-21; no user data",
+  "source": "Installed Grok Bot 1.11.3 app.asar, captured 2026-12-16; no user data",
   "enums": {
     "GrokBotAutomationAction": [
       "UNSPECIFIED",
@@ -7,6 +7,44 @@
       "TOGGLE",
       "EDIT",
       "DELETE"
+    ],
+    "GrokBotLocalToolPermissionCardResolution": [
+      "UNSPECIFIED",
+      "ALLOW_ONCE",
+      "DENY",
+      "ALWAYS",
+      "NEVER"
+    ],
+    "GrokBotAutoReviewApprovalResolution": [
+      "UNSPECIFIED",
+      "APPROVED",
+      "DENIED",
+      "ALWAYS"
+    ],
+    "GrokBotConnectorGrantResolution": [
+      "UNSPECIFIED",
+      "ALLOWED",
+      "SKIPPED",
+      "ALWAYS_THIS_BOT",
+      "ALWAYS_ALL_TEAM_BOTS",
+      "ALLOW_IN_CHANNEL"
+    ],
+    "GrokBotToolPermission": [
+      "UNSPECIFIED",
+      "ALWAYS_ALLOW",
+      "NEEDS_APPROVAL",
+      "BLOCKED"
+    ],
+    "GrokBotTranscriptSearchTarget": [
+      "UNSPECIFIED",
+      "MESSAGES",
+      "FILES"
+    ],
+    "GrokBotEmailSearchMode": [
+      "UNSPECIFIED",
+      "HYBRID",
+      "KEYWORD",
+      "SEMANTIC"
     ]
   },
   "messages": {
@@ -15,9 +53,31 @@
     "GrokBotAgentLiveState": "1 agent_id 9|2 is_running 8|3 is_composing_message 8|4 is_retrying 8|5 activity #0?|6 awaiting #1?|7 updated_at_ms 3|8 stale_after_ms 3|9 box_handoff_request_id 9?|10 box_handoff_instruction 9?|11 session_id 9|12 active_group_member_id 9?|13 has_running_subagents 8|14 surface_task_id 9?|15 working_task_ids 9*|16 last_turn_settlement #2?",
     "GrokBotTurnSettlement": "1 turn_id 9|2 outcome 9|3 settled_at_ms 3|4 client_nonce 9",
     "GrokBotAgentAwaitingState": "1 tab_id 9|2 reason 9|3 since_ms 3",
-    "GrokBotVaultCredential": "1 id 9|2 title 9|3 username 9|4 notes 9|5 sites 9*|6 created_at_ms 3|7 updated_at_ms 3|8 card #0?|9 kind #1|10 contact #2?|11 managed_by #3",
+    "GrokBotVaultCredential": "1 id 9|2 title 9|3 username 9|4 notes 9|5 sites 9*|6 created_at_ms 3|7 updated_at_ms 3|8 card #0?|9 kind #1|10 contact #2?|11 managed_by #3|12 env_secret #4?",
     "GrokBotUserFormVaultEntry": "1 entry_id 9|2 kind 9|3 label 9|4 extra_key 9?|5 value 9|6 created_at_ms 3|7 last_used_at_ms 3|8 origin_host 9?",
     "DeleteGrokBotAgentAutomationResponse": "1 automations #0*",
-    "PutGrokBotSecretRequest": "1 id 9|2 name 9|3 description 9|4 value 9"
+    "PutGrokBotSecretRequest": "1 id 9|2 name 9|3 description 9|4 value 9",
+    "SearchGrokBotTranscriptsRequest": "1 target #0|2 query 9|3 limit 13|4 agent_id 9?|5 before_seq 4?|6 continuation 9?",
+    "GrokBotTranscriptMessageMatch": "1 agent_id 9|2 entry_id 9|3 seq 4|4 role 9|5 timestamp_ms 3|6 snippet 9",
+    "GrokBotAccountAutomationGroup": "1 agent_id 9|2 automations #0*|3 unavailable 8|4 read_individually 8",
+    "GrokBotAgentTask": "1 id 9|2 name 9|3 description 9|4 status 9|5 updated_at_ms 3|27 created_at_ms 3?|6 unread_entry_id 9?|7 unread_preview 9?|8 unread_at_ms 3?|9 pinned_at_ms 3?|10 subagent_ids 9*|11 followed 8|12 cloud_agent_bc_ids 9*|13 file_count 5?|14 last_message_entry_id 9?|15 last_message_at_ms 3?|16 key 9?|17 status_id 9?|18 status_label 9?|19 status_category 9?|20 document_link_count 5?|24 pull_requests #0*|21 automation_id 9?|22 legacy_task_id 9?|23 tag_ids 9*|25 transcript_start_seq 4?|26 transcript_end_seq 4?|28 last_message_preview 9?|29 status_update 9?|30 requested_by_agent_id 9?|31 requested_by_agent_name 9?",
+    "GrokBotMemoryFact": "1 fact_id 9|2 text 9|3 learned_at_ms 3",
+    "ReadGrokBotEmailThreadRequest": "1 thread_id 9|2 max_messages 5|3 body_max_chars 5",
+    "GrokBotEmailThreadMessage": "1 message_id 9|2 direction #0|3 from #1|4 to #1*|5 cc #1*|6 reply_to #1*|7 subject 9|8 occurred_at_ms 3|9 delivery_state 9|10 attachment_count 5|11 body 9|12 body_truncated 8|13 body_status #2|14 attachments #3*|15 sender_is_owner 8",
+    "GrokBotEmailThreadSummary": "1 thread_id 9|2 subject 9|3 message_count 5|4 last_message_at_ms 3|5 participants #0*|6 matching_messages #1*|8 is_spam 8",
+    "GrokBotSkillRevision": "1 id 9|2 skill 9|3 at_ms 3|4 author #0|5 content 9|6 description 9?|7 result_version 9|8 created 8|9 rolled_back 8|10 written_by #1?|11 replaced_version 9|12 turn_id 9?",
+    "RevertGrokBotSkillRequest": "1 agent_id 9|2 name 9|3 revision_id 9|4 skill_version 9",
+    "GrokBotAgentPluginEntry": "1 plugin_id 3 source|2 inline #0 source|3 config_update #1 source",
+    "GrokBotAgentInlinePlugin": "1 name 9|2 display_name 9|3 description 9|4 mcp_config_json 9",
+    "GrokBotAgentPluginConfigUpdate": "1 plugin_id 3|2 mcp_config_json 9",
+    "SetGrokBotMcpToolPermissionsRequest": "1 server_id 9|2 tools 9,#0|3 reads #0?|4 writes #0?",
+    "GrokBotToolPermissionPolicy": "1 tools 9,#0|2 reads #0|3 writes #0",
+    "DuplicateGrokBotAgentRequest": "1 source_agent_id 9|2 agent_id 9",
+    "BeginGrokBotAgentFileUploadRequest": "1 agent_id 9|2 file_name 9|3 size_bytes 3|4 sha256_hex 9|5 content_type 9",
+    "FinishGrokBotAgentFileUploadRequest": "1 agent_id 9|2 upload_token 9",
+    "ResolveGrokBotLocalToolPermissionRequest": "1 agent_id 9|2 entry_id 9|3 request_id 9|4 resolution #0|5 session_id 9?",
+    "ResolveGrokBotAutoReviewApprovalRequest": "1 agent_id 9|2 request_id 9|3 resolution #0|4 approval_platform 9|5 approved_command 9?|6 session_id 9?|8 mcp_elicitation_content 9?|9 apply_to_group 8?|10 group_request_ids 9*",
+    "ResolveGrokBotConnectorGrantRequest": "1 agent_id 9|2 request_id 9|3 resolution #0|4 session_id 9?|5 entry_id 9?",
+    "CreateAutomationWebhookApiKeyRequest": "1 automation_id 9|2 name 9?"
   }
 }

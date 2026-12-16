@@ -3,6 +3,7 @@ import {
   type Bot,
   createBot,
   downloadBotFile,
+  formatBotFile,
   listBotFiles,
   listBots,
   listComputers,
@@ -34,7 +35,13 @@ const USAGE = `Usage:
   grokbot bot computers                    your computers a bot can use (Grok Bot app open)
   grokbot bot files [--bot NAME]           the bot's saved files
   grokbot bot download [--bot NAME] PATH [DIR]
-                                           download a file the bot sent or saved (default DIR: .)`;
+                                           download a file the bot sent or saved (default DIR: .)
+  grokbot bot update|rm|fresh BOT ...      rename, delete or restart a bot (see \`grokbot bot update\`)
+  grokbot bot duplicate BOT [--name NAME]  copy a bot; its own skills do not come along
+  grokbot bot templates                    your bot templates
+  grokbot bot from-template SHARE_ID       make a bot from a template
+  grokbot bot upload FILE --bot BOT        save a file on the bot for good
+  grokbot bot rmfile NAME --bot BOT --yes  delete one of its saved files`;
 
 function take(args: string[], flag: string): string | undefined {
   const i = args.indexOf(flag);
@@ -100,7 +107,7 @@ export async function botCommand(argv: string[]): Promise<number> {
     const bot = pickBot(await listBots(), take(args, "--bot"));
     if (cmd === "files") {
       positional(args, 0);
-      for (const f of await listBotFiles(bot)) console.log(`${f.path}  ${f.sizeBytes} B`);
+      for (const f of await listBotFiles(bot)) console.log(formatBotFile(f));
       return 0;
     }
     if (cmd === "download") {

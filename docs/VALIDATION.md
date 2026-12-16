@@ -1,6 +1,7 @@
 # Validation and known limitations
 
-The vault, management, diagnostics and compact-response changes were checked against Grok Bot 1.0.3.
+The vault, management, diagnostics and compact-response changes were checked against Grok Bot 1.0.3, and the message contracts
+again against 1.11.3 (2026-12-16).
 The app API is unofficial and can change independently of this client.
 
 ## Offline checks
@@ -13,15 +14,29 @@ npm run build
 npm run smoke
 ```
 
-The suite currently contains 200 test cases in eight files, with platform-specific inbox cases selected by OS.
+The suite currently contains 339 test cases in nine files, with platform-specific inbox cases selected by OS.
 It covers authorization and exact target selection,
 single-use inbox handling, metadata-only secret output, omitted protobuf repeated fields, malformed/incomplete
 responses, diagnostics uncertainty, response previews and incremental wait cursors. Cursor tests include pending
 owner requests and streaming entries that mutate in place, including initially empty placeholders.
 
-The stdio smoke starts the real MCP process and checks the 29 default tools. Admin tools remain opt-in with
+The stdio smoke starts the real MCP process and checks the 36 default tools by name (37 with `GROKBOT_MCP_APPROVALS`). Admin tools remain opt-in with
 `GROKBOT_MCP_ADMIN=1`. CI runs the regular test/build/package smoke on Linux, macOS and Windows with Node 22 and 24;
 local verification alone does not establish the result of those remote jobs.
+
+## Checked live on temporary bots (1.11.3, 2026-12-16)
+
+Adding, updating and removing an MCP server; adding and removing a skills-only plugin; a bot's own skills and copying them;
+duplicating a bot; saving, downloading and deleting a file; sending a file in the chat and downloading it; creating a webhook and an e-mail routine, calling the webhook and seeing the
+run succeed; refusal of a Gmail trigger without a connected account.
+
+Not exercised against the server, only with mocked replies:
+
+- answering a permission request (none was open; the parser was run over 280 past requests without sending anything, and
+  none of the answered ones had gained a field, which the check after allowing relies on)
+- changing tool permissions (the test account had none), undoing a skill revision (the server listed none, not
+  even after a bot edited its own skill)
+- creating an inbox (permanent), reading a mail (the inbox was empty), creating a bot from a template (none existed)
 
 ## Installed-app contract check
 
@@ -30,8 +45,8 @@ npm run check:app
 npm run check:app -- --asar /path/to/app.asar
 ```
 
-This reads static descriptors, without executing Electron code or reading app user data. It compares nine message
-contracts and one enum with the captured fixture. In particular, automation permissions contain OPEN, TOGGLE,
+This reads static descriptors, without executing Electron code or reading app user data. It compares 31 message
+contracts and 7 enums with the captured fixture. In particular, automation permissions contain OPEN, TOGGLE,
 EDIT and DELETE; there is no RUN action. Manual runs retain owner/manager checks and server authorization.
 This optional check requires an installed app and is separate from the regular CI suite.
 

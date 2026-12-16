@@ -202,6 +202,109 @@ MCP exposes `bot_info`, `bot_status`, and `grokbot_doctor` as read-only tools. `
 `json: true`. An oversized JSON response returns a clear error instead of truncated JSON. Restart an existing MCP
 host to refresh its tool list after rebuilding this checkout.
 
+## Permission requests
+
+When a bot wants to do something that needs your permission, it posts a card and waits. You can answer from the terminal:
+
+```bash
+grokbot approvals list                            # open requests, with the exact command or file
+grokbot approvals allow APPROVAL_ID --bot BOT     # shows it again and asks you; this once
+grokbot approvals deny APPROVAL_ID --bot BOT
+```
+
+Only requests to use one of **your computers** can be allowed from here, and only when the card can be shown in full:
+a command or a file read, with the computer it is for. File writes (the card does not say what would be written),
+connector, computer-use, payment and all other cards can be allowed in the app only, as can "always allow"; most can be
+denied here. An approval id stands for the card exactly as it was listed: if the card changes, the id no longer works.
+
+**Letting Claude Code answer.** It can always list requests (`bot_approvals`); what it may not allow is shown to it as a
+shortened preview with likely secrets masked. `bot_approval_resolve` exists only when you start the server with one of:
+
+| `GROKBOT_MCP_APPROVALS` | Claude may allow, once |
+|---|---|
+| unset | nothing (the tool is not there; you can still deny in the terminal) |
+| `1` | reading one regular file inside the project folder the server runs in, on this computer, not hidden and not named like credentials. No commands at all: what a command runs depends on the shell over there. |
+| `commands` | **any** command or file read it has been shown in full, on any of your connected computers, unless it has something in it that looks like credentials |
+
+```bash
+claude mcp add --scope user grokbot --env GROKBOT_MCP_APPROVALS=1 -- grokbot mcp
+```
+
+`1` is narrow on purpose: bots mostly ask to run commands, and those stay with you. `commands` hands your decision to
+a program that can be fooled by what it reads, and no word check can tell what a script really does: a command can spend
+money, delete files or read a password without saying so. Choose it only for a bot and a task where you would allow
+anything. In both modes Claude can deny, and can only allow a request that `bot_approvals` has shown it whole, once.
+
+What remains: the app's API cannot tie an answer to the card's content, so a card that changes in the instant between
+the last check and the answer cannot be kept out, only noticed: the client looks again right after allowing, and if the card
+is different it tries to stop the bot and says whether that worked; when it could not look again, it says that too. An allowed
+request can also still be asked about on the computer itself: when you allow in the app, the app makes a note there, which
+no API call does. `1` needs the Grok Bot app on this computer, whose id for it decides what "this
+computer" is. And the switch limits this server's tools only: an
+agent that may run shell commands as you (`grok_agent`, Claude Code's own shell) can do whatever you can. Requests
+are looked for in the newest 100 entries of each chat and of its 10 latest sessions; the list says when something was not read.
+
+## Routines on a schedule or an event
+
+```bash
+grokbot automations list                          # every bot's routines
+grokbot automations create "Deploy note" --bot "Grok Bot" --on webhook --prompt "Summarise the deploy in this chat."
+grokbot automations create "Invoices" --bot "Grok Bot" --on email --detail "from billing@example.com" --prompt-file ./task.md
+grokbot automations enable ID                     # after checking what was saved
+grokbot automations webhook "Deploy note"         # its address, and the private file that holds the key
+grokbot automations fire "Deploy note" "v1.2 is live"
+```
+
+Triggers: `cron`, `webhook`, `email` (the bot's inbox), `gmail`, `outlook`, `slack`, `microsoftTeams`, `github`, `linear`,
+`sentry`, `pagerduty`. The API has no call to create a routine, so the client asks the bot to save it in its chat (this
+uses your plan), **switched off**, and then checks the app's own list. The instructions end with a short reference such as
+`[order 3f9a1c2b4d5e]`: by it the client knows its own routine from one somebody else adds, and finds it when you repeat an
+order that had not finished, instead of making a second. Only a routine saved exactly as ordered counts. If the bot leaves
+it switched on, the client switches it off within seconds and tells you, also whether it already ran. The trigger's settings (schedule, sender,
+repository) come from your words, so compare them in the output before you switch the routine on. The bot is told to
+create nothing when an account isn't connected (tried with Gmail).
+
+The webhook key is never printed. It is kept in `~/.grokbot/webhooks/` (mode `0600`, not on native Windows), separately
+per Cursor account and routine, and only the bot's owner or manager can use it. Text that arrives with an event is
+written by others, so say in the prompt what the bot may do with it. If the reply to a
+webhook call gets lost, the client looks for the new run and tells you whether it started; when it says the result is unclear,
+look at the recent runs before calling again. A run it finds could also be somebody else's call at the same moment.
+
+When the bot is still working as the client reports the routine, the output says so: look at the routine again later. An
+order that never finished is remembered for a day.
+
+## Mail, activity, plugins, skills and files of a bot
+
+```bash
+grokbot mail list                                 # your bots' shared inbox; also search, read, attachment
+grokbot activity search "invoice"                 # all bots' chats; --files for file names
+grokbot activity todos --bot BOT                  # or tasks, memories, sessions, subagents, docs
+grokbot plugins list --bot BOT
+grokbot plugins mcp docs --bot BOT --url https://example.com/mcp --headers-file ./headers.json
+grokbot permissions list                          # what connected tools may do without asking, for all bots
+grokbot skills own --bot BOT                      # skills only this bot has; history, revert, copy
+grokbot bot duplicate BOT --name NAME             # also templates, from-template
+grokbot bot upload report.pdf --bot BOT           # keep a file on the bot; rmfile deletes it
+```
+
+- Changing a bot's plugins replaces the app's whole list. The client locks this between its own processes, keeps every
+  other entry and checks the result, and after a timeout waits about half a minute for the change to show, also when the call is cancelled. A change made in
+  the app at the same moment can still be lost.
+- `plugins mcp` keeps a server's headers and other settings only while its address, or its program with all arguments, stays the same; otherwise give
+  new headers, or drop the old settings with `--no-headers`.
+- A single bot can get its own MCP servers and skills-only plugins. Plugins that connect an account belong to all your
+  bots and are added in the app.
+- `bot rmfile` goes by the file's name, as the app's API does: a file saved under the same name in that very moment is the one
+  deleted.
+- When the reply to an upload gets lost, look at `bot files` before repeating it, or the file can end up there twice.
+- A duplicate does not bring the bot's own skills along; use `grokbot skills copy`.
+- Inbox addresses are permanent, so `mail create` needs `--yes`.
+
+Over MCP the reading tools are always there (`bot_mail`, `bot_search`, `bot_activity`, `bot_plugins`, `bot_own_skills`,
+`bot_templates`, `bot_approvals`); the ones that change something need `GROKBOT_MCP_ADMIN=1`, except answering
+permission requests, which has its own switch (above). The switch decides which tools exist, not what a bot can do: whoever
+can message a bot (`bot_send`) can also ask it to make a routine or change itself.
+
 ## MCP context budget
 
 Bot replies and agent answers use a 12,000-character preview by default. Longer results are saved in full as
@@ -318,13 +421,15 @@ inside the working directory.
 Bots browse pages anyone can write, and their replies reach the model calling the MCP tools, so the bot tools treat
 what that model asks for as untrusted:
 
-- `bot_send` attaches only real images, never hidden files (no `~/.ssh`, no `.env`). To let it send other files from
+- `bot_send` attaches only whole PNG, JPEG, GIF or WebP files (the structure is checked to the last byte, though a valid image can
+  still carry text), never hidden files (no `~/.ssh`, no `.env`). To let it send other files from
   the working directory, start the server with `GROKBOT_MCP_SEND_FILES=1`; the model can't turn that on.
 - Files from a bot are saved in a temp folder, or under `.grokbot/bot-files` in the working directory (never where a
-  test runner or linter picks files up), under plain names, never over an existing file, readable only by you.
+  test runner or linter picks files up, nor inside another project in the temp folder), under plain names, never over an existing file, readable only by you.
 - Bot text loses terminal control characters and is capped; the tool descriptions mark it as untrusted.
 - Tools that delete, overwrite a bot's instructions or make a bot act outward (`bot_update`, `bot_delete`,
   `bot_fresh_conversation`, `bot_skill_put|remove|make_private`, `bot_secret_delete`, `automation_run|set_enabled|delete`)
+  and the ones that create routines or change plugins, MCP servers, tool permissions, files, tasks and inboxes
   are only offered when you start the server with `GROKBOT_MCP_ADMIN=1`; the model can't turn that on. The CLI
   (`grokbot bot rm`, `grokbot automations run`, ...) always has them.
 - The Cursor token only goes to `*.cursor.sh` over HTTPS, without following redirects.

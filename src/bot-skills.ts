@@ -268,8 +268,13 @@ const USAGE = `Usage:
                                                      add a skill, or replace the text of one with that name
   grokbot skills rm NAME [--bot BOT]                 remove a skill (its text is gone with it)
   grokbot skills private NAME [--bot BOT]            make a plugin's skill a private copy you can edit
+  grokbot skills own [--bot BOT]                     the skills the bot keeps for itself
+  grokbot skills history NAME [--bot BOT] [--show REVISION]
+                                                     who changed a skill and when, or one revision's text
+  grokbot skills revert NAME REVISION --bot BOT      undo that change
+  grokbot skills copy NAME --from BOT --bot BOT      give a bot its own copy of another bot's skill
 
-BOT is a name or id. list/get default to your main bot; put, rm and private need --bot (an exact name or id). Skills are at most ${SKILL_LIMITS.body} characters.`;
+BOT is a name or id. list/get default to your main bot; put, rm, private, revert and copy need --bot (an exact name or id). Skills are at most ${SKILL_LIMITS.body} characters.`;
 
 function take(args: string[], flag: string): string | undefined {
   const i = args.indexOf(flag);
@@ -377,6 +382,26 @@ export async function skillsCommand(argv: string[]): Promise<number> {
       if (cmd === "rm") await removeSkill(target.agentId, name, signal);
       else await makeSkillPrivate(target.agentId, name, signal);
       console.log(cmd === "rm" ? `Removed ${name} from ${target.name}.` : `${name} on ${target.name} is now a private copy.`);
+      return 0;
+    }
+    if (cmd && ["own", "history", "revert", "copy"].includes(cmd)) {
+      const own = await import("./own-skills.js");
+      const botRef = take(args, "--bot"), from = cmd === "copy" ? take(args, "--from") : undefined, show = cmd === "history" ? take(args, "--show") : undefined;
+      if (botRef !== undefined && !botRef.trim()) throw new Error("--bot needs a value.");
+      const [name, revision] = done(args, cmd === "own" ? 0 : cmd === "revert" ? 2 : 1);
+      if (cmd !== "own" && !name) throw new Error("Which skill? `grokbot skills own`.");
+      const target = cmd === "own" || cmd === "history" ? pickBot(await listBots(), botRef) : pickBotExact(await listBots(), botRef);
+      if (cmd === "own") console.log(own.formatOwn(await own.listOwnSkills(target, signal)) || `${target.name} has no skills of its own.`);
+      else if (cmd === "history") {
+        const history = await own.skillHistory(target, name, signal);
+        const hit = history.revisions.find((r) => r.id === show);
+        if (show && !hit) throw new Error("No such revision.");
+        console.log(hit ? own.formatRevision(hit) : own.formatHistory(history) || "No recorded revisions of that skill.");
+      } else if (cmd === "revert") console.log(`Skill ${name}: ${await own.revertSkill(target, name, revision, signal)}.`);
+      else {
+        const r = await own.copySkill(pickBotExact(await listBots(), from), name, target, signal);
+        console.log(`${r.created ? "Added" : "Replaced"} skill ${r.name} on ${target.name}.`);
+      }
       return 0;
     }
     console.log(USAGE);

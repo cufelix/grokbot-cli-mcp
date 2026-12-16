@@ -166,9 +166,9 @@ const MAX_SOURCE_BYTES = 20 * 1024 * 1024;
 /** Real image type from magic bytes, so a "source image" can't be ~/.ssh/id_rsa or a .env file. */
 export function sniffImage(data: Uint8Array): string | undefined {
   const ascii = (from: number, to: number) => String.fromCharCode(...data.subarray(from, to));
-  if (data[0] === 0x89 && ascii(1, 4) === "PNG") return "image/png";
+  if (data[0] === 0x89 && ascii(1, 8) === "PNG\r\n\x1a\n") return "image/png";
   if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
-  if (ascii(0, 3) === "GIF") return "image/gif";
+  if (/^GIF8[79]a$/.test(ascii(0, 6))) return "image/gif";
   if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
   return undefined;
 }
@@ -215,6 +215,7 @@ for (const [net, prefix] of [
   ["2002::", 16], // 6to4 embeds an IPv4 address
   ["fc00::", 7], // unique local
   ["fe80::", 10], // link-local
+  ["fec0::", 10], // site-local, deprecated but still routed in places
   ["ff00::", 8], // multicast
 ] as const) {
   PRIVATE_V6.addSubnet(net, prefix, "ipv6");
