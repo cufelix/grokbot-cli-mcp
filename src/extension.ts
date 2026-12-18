@@ -1,5 +1,5 @@
 // Built-in grokbot extension for pi: Grok-native tools plus grokbot branding.
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import {
   CustomEditor,
   defineTool,

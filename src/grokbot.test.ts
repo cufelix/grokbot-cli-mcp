@@ -114,6 +114,8 @@ describe("MCP server", () => {
       "automation_delete", "automation_run", "automation_set_enabled", "bot_delete", "bot_fresh_conversation",
       "bot_secret_delete", "bot_skill_make_private", "bot_skill_put", "bot_skill_remove", "bot_update",
       "vault_delete", "vault_form_delete",
+      "automation_create", "automation_webhook", "bot_clone", "bot_file_delete", "bot_file_put", "bot_mail_create_inbox", "bot_mcp_put",
+      "bot_plugin_change", "bot_skill_copy", "bot_skill_revert", "bot_task_done", "bot_tool_permissions_set",
     ];
     const names = async () => (await (await connect()).listTools()).tools.map((t) => t.name);
     expect((await names()).filter((n) => admin.includes(n))).toEqual([]);
@@ -126,18 +128,40 @@ describe("MCP server", () => {
     }
   });
 
+  it("offers answering permission requests only with its own switch", async () => {
+    const offered = async () => (await (await connect()).listTools()).tools.some((t) => t.name === "bot_approval_resolve");
+    expect(await offered()).toBe(false);
+    try {
+      vi.stubEnv("GROKBOT_MCP_ADMIN", "1");
+      expect(await offered()).toBe(false);
+      vi.stubEnv("GROKBOT_MCP_ADMIN", "");
+      for (const [value, on] of [["true", false], ["1", true], ["commands", true]] as const) {
+        vi.stubEnv("GROKBOT_MCP_APPROVALS", value);
+        expect(await offered(), value).toBe(on);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("exposes the Grok tools", async () => {
     const { tools } = await (await connect()).listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
       "automation_list",
       "automation_transcript",
+      "bot_activity",
+      "bot_approvals",
       "bot_computers",
       "bot_create",
       "bot_download",
       "bot_files",
       "bot_info",
       "bot_list",
+      "bot_mail",
+      "bot_own_skills",
+      "bot_plugins",
       "bot_read",
+      "bot_search",
       "bot_secret_put",
       "bot_secrets_list",
       "bot_send",
@@ -145,6 +169,7 @@ describe("MCP server", () => {
       "bot_status",
       "bot_stop",
       "bot_submit_secret",
+      "bot_templates",
       "bot_wait",
       "grok_agent",
       "grok_ask",
@@ -305,7 +330,7 @@ describe("outputPath", () => {
 });
 
 describe("untrusted tool arguments", () => {
-  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==", "base64");
 
   it("only accepts real images as local sources", async () => {
     const cwd = tmp();
@@ -315,6 +340,8 @@ describe("untrusted tool arguments", () => {
     await expect(loadImage("id_rsa", cwd)).rejects.toThrow("Not a PNG, JPEG, GIF or WebP image");
     await expect(loadImage("cat.png", cwd)).rejects.toThrow("Not a PNG");
     expect((await loadImage("ok.bin", cwd)).mediaType).toBe("image/png");
+    writeFileSync(join(cwd, "more.png"), Buffer.concat([png, Buffer.from("secret text")]));
+    await expect(loadImage("more.png", cwd)).rejects.toThrow(/other data after it/);
     expect(sniffImage(Buffer.from("RIFF0000WEBPVP8 "))).toBe("image/webp");
   });
 
@@ -516,9 +543,9 @@ describe("Grok Bot app client", () => {
     expect(() => attachable(join(outside, ".ssh", "pic.png"), cwd)).toThrow(/hidden/);
   });
 
-  it("saves into the temp folder as asked, project files only under .grokbot/bot-files, never elsewhere", () => {
+  it("saves only under .grokbot/bot-files, in the working directory or the temp folder", () => {
     expect(saveDir("qa", tmp())).toMatch(/[\\/]\.grokbot[\\/]bot-files[\\/]qa$/);
-    expect(saveDir(join(tmp(), "shots"))).toMatch(/shots$/);
+    expect(saveDir(join(tmp(), "shots"))).toMatch(/shots[\\/]\.grokbot[\\/]bot-files$/);
     const project = mkdtempSync(join(process.cwd(), "grokbot-test-"));
     try {
       expect(saveDir(undefined, project)).toBe(join(project, ".grokbot", "bot-files"));
@@ -532,7 +559,7 @@ describe("Grok Bot app client", () => {
     const trap = tmp();
     const elsewhere = tmp();
     symlinkSync(elsewhere, join(trap, ".grokbot"));
-    expect(() => saveDir(undefined, trap)).toThrow(/outside the working directory/);
+    expect(() => saveDir(undefined, trap)).toThrow(/leads outside/);
     expect(existsSync(join(elsewhere, "bot-files"))).toBe(false);
     expect(() => saveDir(join(homedir(), "Library", "LaunchAgents"), tmp())).toThrow(/working directory/);
     expect(() => saveDir(".git/hooks", tmp())).toThrow(/hidden/);

@@ -1,6 +1,6 @@
 // Skills on demand: with many installed skills, pi's prompt index (name + description of each) costs ~100k tokens a
 // turn. Past SKILL_INDEX_LIMIT the index leaves the prompt and the model looks skills up with find_skill instead.
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const SKILL_INDEX_LIMIT = 30;

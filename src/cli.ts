@@ -21,7 +21,12 @@ const commandHelp = `Grok Bot commands:
   grokbot skills                  bot skill commands
   grokbot secrets                 team-shared bot secrets
   grokbot submit BOT              pending one-time values
-  grokbot automations help         scheduled routines
+  grokbot automations help         routines: on a schedule or an event, webhooks
+  grokbot approvals                what bots wait for permission to do; allow or deny it
+  grokbot activity                 search chats; tasks, to-dos, memories
+  grokbot mail                     the bots' e-mail inbox
+  grokbot plugins                  plugins and MCP servers of a bot
+  grokbot permissions              what connected tools may do without asking
   grokbot vault                   logins and saved form answers
   grokbot mcp                     MCP server
   grokbot                         interactive terminal agent`;
@@ -54,11 +59,23 @@ if (args[0] === "bot" && ["update", "rm", "fresh"].includes(args[1])) {
   process.exit();
 }
 
+if (args[0] === "bot" && ["duplicate", "templates", "from-template", "upload", "rmfile"].includes(args[1])) {
+  const { provisionCommand } = await import("./provision.js");
+  process.exitCode = await provisionCommand(args.slice(1));
+  await drain();
+  process.exit();
+}
+
 for (const [name, module, command, rest] of [
   ["skills", "./bot-skills.js", "skillsCommand", 1],
   ["secrets", "./secrets.js", "secretsCommand", 1],
   ["submit", "./secrets.js", "secretsCommand", 0],
   ["automations", "./automations.js", "automationsCommand", 1],
+  ["mail", "./mail.js", "mailCommand", 1],
+  ["activity", "./activity.js", "activityCommand", 1],
+  ["approvals", "./approvals.js", "approvalsCommand", 1],
+  ["plugins", "./plugins.js", "pluginsCommand", 1],
+  ["permissions", "./plugins.js", "permissionsCommand", 1],
 ] as const) {
   if (args[0] !== name) continue;
   const run = (await import(module))[command] as (argv: string[]) => Promise<number>;

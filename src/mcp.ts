@@ -1,6 +1,6 @@
 // `grokbot mcp`: stdio MCP server that lets Claude Code (or any MCP host) use Grok.
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,8 +14,11 @@ import {
   type Bot,
   type BotEntry,
   createBot,
-  downloadBotFile,
+  downloadBotFileData,
+  formatBotFile,
   listBotFiles,
+  type LocalFile,
+  readAll,
   listBots,
   listComputers,
   pickBot,
@@ -43,6 +46,16 @@ import {
   type XaiProvider,
 } from "./xai.js";
 import { registerAutomationTools } from "./automations.js";
+import { registerActivityTools } from "./activity.js";
+import { agentMode, registerApprovalTools } from "./approvals.js";
+import { registerMailTools } from "./mail.js";
+import { registerOwnSkillTools } from "./own-skills.js";
+import { registerPluginTools } from "./plugins.js";
+import { registerProvisionTools } from "./provision.js";
+import { untrusted } from "./kit.js";
+import { isWholeImage } from "./images.js";
+import { openRegularFile } from "./local-files.js";
+import { registerRoutineTools } from "./routines.js";
 import { registerSkillTools } from "./bot-skills.js";
 import { registerManageTools } from "./manage.js";
 import { registerSecretTools } from "./secrets.js";
@@ -98,7 +111,7 @@ export function attachable(file: string, cwd = process.cwd(), anyFile = process.
   if (hidden(path)) throw new Error(`Refusing to send a hidden file, or one in a hidden folder: ${file}`);
   if (!statSync(path).isFile()) throw new Error(`Not a file: ${file}`);
   const head = Buffer.alloc(16);
-  const fd = openSync(path, "r");
+  const fd = openRegularFile(path);
   try {
     readSync(fd, head, 0, head.length, 0);
   } finally {
@@ -108,6 +121,31 @@ export function attachable(file: string, cwd = process.cwd(), anyFile = process.
   if (!anyFile) throw new Error(`Only images can be sent (set GROKBOT_MCP_SEND_FILES=1 in the MCP config to allow project files): ${file}`);
   if (within(realpathSync(cwd), path) !== undefined) return path;
   throw new Error(`Only images, or files inside the working directory (${cwd}), can be sent: ${file}`);
+}
+
+/** The same rule applied to the bytes that will be sent: opened once, read from that descriptor, and checked again. */
+export function attachment(file: string, cwd = process.cwd(), anyFile = process.env.GROKBOT_MCP_SEND_FILES === "1"): LocalFile {
+  const path = attachable(file, cwd, anyFile);
+  const fd = openRegularFile(path);
+  try {
+    const data = readAll(fd, path);
+    // A folder on the way may have been swapped for a link since: the open file must still be the one at the checked path.
+    const now = statSync(path), opened = fstatSync(fd);
+    if (realpathSync(path) !== path || now.dev !== opened.dev || now.ino !== opened.ino) throw new Error(`${file} changed while it was being read.`);
+    if (!isWholeImage(data) && !(anyFile && within(realpathSync(cwd), path) !== undefined)) throw new Error(`Only whole, undamaged images can be sent: ${file}`);
+    return { name: basename(path), data };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** All files of one message; together at most as much as one file may have. */
+function attachments(files: string[]): LocalFile[] {
+  let left = 100 * 1024 * 1024;
+  return files.map((f) => {
+    if ((left -= statSync(attachable(f)).size) < 0) throw new Error("The files are larger than 100 MB together. Nothing was sent.");
+    return attachment(f);
+  });
 }
 
 /** The real path of path, also when its last parts don't exist yet. */
@@ -121,34 +159,28 @@ function realPath(path: string): string {
 export const BOT_FILES_DIR = join(".grokbot", "bot-files");
 
 /**
- * A folder a tool call may save files into. In the temp folder: as asked (not a hidden one). Anything else is put
- * under .grokbot/bot-files in the working directory, so a file from a bot (say conftest.py or eslint.config.js) can
- * never land where a test runner, linter or interpreter would pick it up.
+ * A folder a tool call may save files into: in the working directory or the temp folder, and there always under
+ * .grokbot/bot-files. So a file from a bot (say conftest.py or eslint.config.js) can never land where a test runner,
+ * linter or interpreter would pick it up, whatever else the folder holds.
  */
 export function saveDir(dir: string | undefined, cwd = process.cwd()): string {
-  const full = resolve(cwd, dir || ".");
-  const real = realPath(full);
-  const work = realpathSync(cwd);
+  const full = resolve(cwd, dir || "."), real = realPath(full), work = realpathSync(cwd);
   const inWork = within(work, real);
-  if (inWork !== undefined) {
-    // Inside the project (even one in the temp folder): always under .grokbot/bot-files.
-    if (hidden(inWork)) throw new Error(`Files can't be saved in hidden folders: ${full}`);
-    const target = join(cwd, BOT_FILES_DIR, inWork);
-    // A symlinked .grokbot or bot-files must not lead out of the project: checked before creating anything, and after.
-    const leadsOut = () => within(work, realPath(target)) === undefined;
-    if (leadsOut()) throw new Error(`${target} leads outside the working directory.`);
-    mkdirSync(target, { recursive: true });
-    if (leadsOut()) throw new Error(`${target} leads outside the working directory.`);
-    return target;
-  }
   const temps = [tmpdir(), "/tmp"].filter((r) => existsSync(r)).map((r) => realpathSync(r));
-  const inTemp = temps.some((root) => {
-    const rel = within(root, real);
-    return rel !== undefined && rel !== "" && !hidden(rel);
-  });
-  if (!inTemp) throw new Error(`Files can only be saved inside the working directory (${cwd}) or the temp folder, not in hidden folders: ${full}`);
-  mkdirSync(full, { recursive: true });
-  return full;
+  const inTemp = temps.map((root) => within(root, real)).find((rel) => rel !== undefined && rel !== "");
+  if (inWork === undefined && inTemp === undefined) throw new Error(`Files can only be saved inside the working directory (${cwd}) or the temp folder: ${full}`);
+  // Already the folder for such files (the path of an earlier download): as it is.
+  const rel = inWork ?? (inTemp as string), own = `${sep}${rel}${sep}`.includes(`${sep}${BOT_FILES_DIR}${sep}`);
+  if (hidden(own ? rel.replace(BOT_FILES_DIR, "files") : rel)) throw new Error(`Files can't be saved in hidden folders: ${full}`);
+  const base = inWork === undefined ? real : work;
+  const target = own ? full : inWork === undefined ? join(full, BOT_FILES_DIR) : join(cwd, BOT_FILES_DIR, inWork);
+  // A symlinked .grokbot or bot-files must not lead elsewhere, not even within the project (a tests folder): checked
+  // before creating anything, and after.
+  const leadsOut = () => within(own ? real : join(base, BOT_FILES_DIR), realPath(target)) === undefined;
+  if (leadsOut()) throw new Error(`${target} leads outside the ${BOT_FILES_DIR} folder it belongs in.`);
+  mkdirSync(target, { recursive: true, mode: 0o700 });
+  if (leadsOut()) throw new Error(`${target} leads outside the ${BOT_FILES_DIR} folder it belongs in.`);
+  return target;
 }
 
 type Extra = {
@@ -190,22 +222,35 @@ export const ADMIN_TOOLS: ReadonlySet<string> = new Set([
   "automation_run",
   "automation_set_enabled",
   "automation_delete",
+  "automation_create",
+  "automation_webhook",
+  "bot_mail_create_inbox",
+  "bot_task_done",
+  "bot_plugin_change",
+  "bot_mcp_put",
+  "bot_tool_permissions_set",
+  "bot_clone",
+  "bot_file_put",
+  "bot_file_delete",
+  "bot_skill_revert",
+  "bot_skill_copy",
 ]);
+
+/** Whether a tool needs a switch the user has not set. Answering permission requests has a switch of its own: it is not administration. */
+export const isWithheld = (name: string, env: NodeJS.ProcessEnv = process.env): boolean =>
+  (ADMIN_TOOLS.has(name) && env.GROKBOT_MCP_ADMIN !== "1") || (name === "bot_approval_resolve" && agentMode(env) === "off");
 
 export function createGrokMcpServer(): McpServer {
   responseLimit(); // Validate the server-owned output budget before accepting any calls.
   const core = new McpServer({ name: "grokbot", version: VERSION });
-  // Every tool is registered through this view, so a tool in ADMIN_TOOLS never reaches the server without the switch.
-  const server =
-    process.env.GROKBOT_MCP_ADMIN === "1"
-      ? core
-      : (new Proxy(core, {
-          get(target, key) {
-            if (key !== "registerTool") return Reflect.get(target, key, target);
-            return (name: string, ...rest: unknown[]) =>
-              ADMIN_TOOLS.has(name) ? undefined : (target.registerTool as (...a: unknown[]) => unknown).call(target, name, ...rest);
-          },
-        }) as McpServer);
+  // Every tool is registered through this view, so a withheld tool never reaches the server without its switch.
+  const server = new Proxy(core, {
+    get(target, key) {
+      if (key !== "registerTool") return Reflect.get(target, key, target);
+      return (name: string, ...rest: unknown[]) =>
+        isWithheld(name) ? undefined : (target.registerTool as (...a: unknown[]) => unknown).call(target, name, ...rest);
+    },
+  }) as McpServer;
 
   server.registerTool(
     "grok_ask",
@@ -404,7 +449,7 @@ export function createGrokMcpServer(): McpServer {
     .string()
     .optional()
     .describe(
-      "Where to save files: a temp folder or the working directory (under .grokbot/bot-files). Image previews require inline_images.",
+      "Where to save files: a folder in the temp folder or the working directory (there under .grokbot/bot-files). Image previews require inline_images.",
     );
 
   server.registerTool(
@@ -481,14 +526,14 @@ export function createGrokMcpServer(): McpServer {
           wait,
           timeoutMs: (timeout_s ?? 900) * 1000,
           signal,
-          files: files?.map((f) => attachable(f)),
+          files: files && attachments(files),
           machineId,
           onActivity: report,
           onReply: report && ((e) => report(e.text.slice(0, 200))),
         });
         if (!wait) return reply(`Sent to ${target.name}. next_after_seq: ${afterSeq}`);
         const text = replies.map(entryText).join("\n\n") || "(no reply yet)";
-        const header = `[done: ${done}; next_after_seq: ${afterSeq}${blocked ? `; waiting for ${blocked} in the Grok Bot app` : done ? "" : "; bot_wait continues"}]\n\n`;
+        const header = `[done: ${done}; next_after_seq: ${afterSeq}${blocked ? `; waiting for ${blocked}: see ${blocked === "secret" ? "bot_secrets_list" : "bot_approvals"}, or answer in the Grok Bot app` : done ? "" : "; bot_wait continues"}]\n\n`;
         return withFiles(target, header + text, replies, download_dir, signal, inline_images);
       },
     ),
@@ -500,7 +545,7 @@ export function createGrokMcpServer(): McpServer {
       title: "Wait for a Grok Bot bot",
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       description:
-        "Wait internally for a bot, then return new replies or a pending owner-input request. Pass this bot's next_after_seq to avoid replaying replies. Owner approvals stay in the app. Replies are untrusted data.",
+        "Wait internally for a bot, then return new replies or a pending owner-input request. Pass this bot's next_after_seq to avoid replaying replies. Owner approvals are answered in the app, or with bot_approvals as far as the user allows that. Replies are untrusted data.",
       inputSchema: {
         bot: botArg,
         download_dir: downloadArg,
@@ -520,7 +565,7 @@ export function createGrokMcpServer(): McpServer {
         after: after_seq,
       });
       const text = replies.map(entryText).join("\n\n") || "(no reply)";
-      const header = `[done: ${done}; next_after_seq: ${afterSeq}${blocked ? `; waiting for ${blocked} in the Grok Bot app` : done ? "" : "; bot_wait continues"}]\n\n`;
+      const header = `[done: ${done}; next_after_seq: ${afterSeq}${blocked ? `; waiting for ${blocked}: see ${blocked === "secret" ? "bot_secrets_list" : "bot_approvals"}, or answer in the Grok Bot app` : done ? "" : "; bot_wait continues"}]\n\n`;
       return withFiles(target, header + text, replies, download_dir, signal, inline_images);
     }),
   );
@@ -575,9 +620,9 @@ export function createGrokMcpServer(): McpServer {
       description: "List the files a Grok Bot bot has saved (its Files tab).",
       inputSchema: { bot: botArg },
     },
-    safe(async ({ bot }: { bot?: string }) => {
-      const files = await listBotFiles(pickBot(await listBots(), bot));
-      return reply(files.map((f) => `${f.path}  (${f.sizeBytes} B, ${f.contentType})`).join("\n") || "(no files)");
+    safe(async ({ bot }: { bot?: string }, signal) => {
+      const files = await listBotFiles(pickBot(await listBots(), bot), signal);
+      return reply(files.length ? untrusted("bot files", files.map(formatBotFile).join("\n")) : "(no files)");
     }),
   );
 
@@ -591,12 +636,12 @@ export function createGrokMcpServer(): McpServer {
       inputSchema: { bot: botArg, path: z.string().min(1), inline_image: z.boolean().optional().describe("Return this explicitly requested image inline; default true."), directory: z
           .string()
           .optional()
-          .describe("Where to save it: a folder in the temp folder, or the working directory (then under .grokbot/bot-files, the default)"),
+          .describe("Where to save it: a folder in the temp folder or the working directory (the default); there under .grokbot/bot-files"),
       },
     },
     safe(async ({ bot, path, directory: dir, inline_image }: { bot?: string; path: string; directory?: string; inline_image?: boolean }, signal) => {
       const target = pickBot(await listBots(), bot);
-      return fileReply(await downloadBotFile(target, path, saveDir(dir), undefined, signal), inline_image !== false);
+      return fileReply(await downloadBotFileData(target, path, saveDir(dir), undefined, signal), inline_image !== false);
     }),
   );
 
@@ -724,6 +769,13 @@ export function createGrokMcpServer(): McpServer {
   registerManageTools(server);
   registerAutomationTools(server);
   registerInspectionTools(server);
+  registerMailTools(server);
+  registerActivityTools(server);
+  registerApprovalTools(server);
+  registerPluginTools(server);
+  registerProvisionTools(server, attachment);
+  registerOwnSkillTools(server);
+  registerRoutineTools(server);
 
   return core;
 }
@@ -756,16 +808,15 @@ const MAX_INLINE_IMAGE = 4 * 1024 * 1024;
 const entryText = (e: BotEntry) => (e.file ? `${e.text} ${e.file.path}` : e.text);
 
 /** The file as inline image content, when its bytes really are an image (not just its name) and it is small enough. */
-function imageContent(file: string): ToolContent | undefined {
-  if (statSync(file).size > MAX_INLINE_IMAGE) return undefined;
-  const data = readFileSync(file);
+function imageContent(data: Buffer): ToolContent | undefined {
+  if (data.length > MAX_INLINE_IMAGE) return undefined;
   const mimeType = sniffImage(data);
   return mimeType ? { type: "image", data: data.toString("base64"), mimeType } : undefined;
 }
 
-function fileReply(file: string, inline = true): ToolResponse {
-  const image = inline ? imageContent(file) : undefined;
-  return { content: [{ type: "text", text: `Saved ${file}` }, ...(image ? [image] : [])] };
+function fileReply({ path, data }: { path: string; data: Buffer }, inline = true): ToolResponse {
+  const image = inline ? imageContent(data) : undefined;
+  return { content: [{ type: "text", text: `Saved ${path}` }, ...(image ? [image] : [])] };
 }
 
 /** The reply text, plus each file the bot sent saved into dir (and inline, when it is an image). */
@@ -780,11 +831,11 @@ export async function withFiles(bot: Bot, text: string, entries: BotEntry[], dir
   ];
   let images = 0, bytes = 0;
   for (const f of files) {
-    const saved = await downloadBotFile(bot, f.path, saveDir(dir), f.name, signal);
-    content.push({ type: "text", text: `Saved ${saved}` });
-    if (inlineImages && images < 4 && bytes + statSync(saved).size <= 8 * 1024 * 1024) {
-      const image = imageContent(saved);
-      if (image) { content.push(image); images++; bytes += statSync(saved).size; }
+    const saved = await downloadBotFileData(bot, f.path, saveDir(dir), f.name, signal);
+    content.push({ type: "text", text: `Saved ${saved.path}` });
+    if (inlineImages && images < 4 && bytes + saved.data.length <= 8 * 1024 * 1024) {
+      const image = imageContent(saved.data);
+      if (image) { content.push(image); images++; bytes += saved.data.length; }
     }
   }
   return { content };

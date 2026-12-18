@@ -2,10 +2,9 @@
 // Unofficial: it calls the same private Connect API the app uses (aiserver.v1.GrokBotService), with the user's own
 // Cursor login, so messages and replies show up in the app. It can break whenever the app's API changes.
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { lookup } from "node:dns/promises";
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
-import { isIP } from "node:net";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { storageGet, storagePut } from "./storage.js";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 
@@ -79,12 +78,37 @@ function readToken(): string {
   throw new Error("Not signed in to Cursor. Run `grokbot login --cursor` (or `cursor-agent login`), or set CURSOR_ACCESS_TOKEN.");
 }
 
-/** One Connect call against the app's API. Shared with vault.ts, which talks to the same service. */
-export async function rpc<T>(method: string, body: object, signal?: AbortSignal, retried = false): Promise<T> {
+/** Who is signed in, as a stable id for filing things per account (the token's subject; never shown or sent). */
+export function accountId(): string {
+  const t = token();
+  try {
+    const sub = JSON.parse(Buffer.from(t.split(".")[1] ?? "", "base64url").toString("utf8")).sub;
+    if (typeof sub === "string" && sub) return sub;
+  } catch {
+    // not a JWT: the token itself stands for the account
+  }
+  return createHash("sha256").update(t).digest("hex");
+}
+
+/** An HTTP error from the API. A 4xx means the server refused; anything else leaves open whether a write went through. */
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+  get refused(): boolean {
+    return this.status >= 400 && this.status < 500 && this.status !== 408;
+  }
+}
+
+/**
+ * One Connect call against the app's API. `service` names another service on the same backend (the plugin catalog).
+ * `quiet` is for requests that carry a secret: the server's text, which may quote the request, stays out of the error.
+ */
+export async function rpc<T>(method: string, body: object, signal?: AbortSignal, retried = false, service?: "aiserver.v1.DashboardService", quiet = false): Promise<T> {
   // The token goes with every call: only to Cursor's own servers over HTTPS, also when GROKBOT_BOTS_API is overridden.
   if (!/^https:\/\/[a-z0-9.-]+\.cursor\.sh\//.test(API)) throw new Error(`GROKBOT_BOTS_API must be an https://….cursor.sh/ URL, not ${API}`);
   const timeout = AbortSignal.timeout(30_000);
-  const res = await fetch(`${API}/${method}`, {
+  const res = await fetch(`${service ? API.replace(/[^/]+$/, service) : API}/${method}`, {
     method: "POST",
     headers: { authorization: `Bearer ${token()}`, "content-type": "application/json", "connect-protocol-version": "1" },
     body: JSON.stringify(body),
@@ -100,13 +124,17 @@ export async function rpc<T>(method: string, body: object, signal?: AbortSignal,
     } catch {
       // the retry below reports the auth error
     }
-    return rpc(method, body, signal, true);
+    return rpc(method, body, signal, true, service, quiet);
+  }
+  if (!res.ok && quiet) {
+    await res.body?.cancel().catch(() => {});
+    throw new ApiError(res.status, `Grok Bot API ${method} failed (${res.status}); details are withheld because the request carried a secret.`);
   }
   if (!res.ok) {
     // The error body is the server's text: control characters (newlines, escapes, bidi marks) go, it is capped, and it is
     // labelled as what it is, so it can't pose as output of ours.
     const detail = (await readCapped(res, 4096, false)).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ").slice(0, 300);
-    throw new Error(`Grok Bot API ${method} failed (${res.status}); the server said: «${detail}»`);
+    throw new ApiError(res.status, `Grok Bot API ${method} failed (${res.status}); the server said: «${detail}»`);
   }
   const text = await readCapped(res, MAX_RESPONSE);
   try {
@@ -152,6 +180,19 @@ async function readCapped(res: Response, max: number, strict = true): Promise<st
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** Values that look like secrets: after a word such as "Bearer" or "password", or a long run of letters and digits. */
+const SECRETS: [RegExp, string][] = [
+  // A quoted value whole, spaces and all; an open quote up to the end.
+  [/\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|cookie)(["']?\s*[=:]\s*|\s+)(["'])(?:\\[^]|(?!\3)[^\\])+\3?/gi, "$1$2$3[hidden]$3"],
+  [/\b(bearer|basic)\s+[^\s"']{4,}/gi, "$1 [hidden]"],
+  [/\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|cookie)(["']?\s*[=:]\s*["']?|\s+["']?)(?!(?:bearer|basic) |\[hidden\])(?:\\[^]|[^\s"'\\]){4,}/gi, "$1$2[hidden]"],
+  [/(https?:\/\/[^\s/:@"']*:)[^\s/@"']+@/gi, "$1[hidden]@"],
+  [/(?=[A-Za-z0-9_\-+=]*\d)(?=[A-Za-z0-9_\-+=]*[A-Za-z])[A-Za-z0-9_\-+=]{32,}/g, "[hidden]"],
+];
+
+/** Text with such values masked. A help against accidents, not a guarantee. */
+export const redact = (text: string): string => SECRETS.reduce((t, [pattern, mask]) => t.replace(pattern, mask), text);
+
 export async function listBots(): Promise<Bot[]> {
   const { agents } = await rpc<{ agents?: unknown }>("ListGrokBotAgents", {});
   if (agents !== undefined && !Array.isArray(agents)) throw new Error("The app returned a bot list in an unexpected shape.");
@@ -180,6 +221,7 @@ export function pickBotExact(bots: Bot[], ref: string | undefined): Bot {
   const r = ref.toLowerCase();
   const hits = bots.filter((b) => b.id === ref || b.agentId === ref || b.name.toLowerCase() === r);
   if (hits.length !== 1) throw new Error(hits.length ? "More than one bot has that name: use its id." : "No bot has exactly that name or id.");
+  if (!hits[0].agentId) throw new Error("The app gave no usable id for that bot. Nothing was done.");
   return hits[0];
 }
 
@@ -201,8 +243,8 @@ export async function createBot(name: string, description = ""): Promise<Bot> {
 }
 
 /** Stops whatever the bot is doing (as the app's stop button does). Returns whether it was working. */
-export async function stopBot(bot: Bot): Promise<boolean> {
-  const res = await rpc<{ hadActiveRun?: boolean }>("InterruptGrokBotAgentRun", { agentId: bot.agentId, reason: "user_interrupt" });
+export async function stopBot(bot: Bot, sessionId = ""): Promise<boolean> {
+  const res = await rpc<{ hadActiveRun?: boolean }>("InterruptGrokBotAgentRun", { agentId: bot.agentId, reason: "user_interrupt", ...(sessionId ? { sessionId } : {}) });
   return res.hadActiveRun === true;
 }
 
@@ -235,8 +277,14 @@ export function pickComputer(computers: Computer[], ref?: string): Computer {
   throw new Error(prefixed.length ? `"${ref}" matches several computers: ${names}` : `No computer named "${ref}". Computers: ${names}`);
 }
 
+/** One line for a saved file. Path and name come from the bot: one with odd characters is shown escaped, so it cannot fake a line. */
+export function formatBotFile(f: BotFile): string {
+  const plain = (t: string) => (/^[^\p{C}\p{Zl}\p{Zp}]*$/u.test(t) && !/<<<|>>>/.test(t) ? t : JSON.stringify(t).replace(/[<>\p{C}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`));
+  return `${plain(f.path)}  ${f.sizeBytes} B  ${plain(f.contentType.slice(0, 100))}${f.path.endsWith(`/${f.name}`) ? "" : `  ${plain(f.name)}`}`;
+}
+
 /** The bot's saved files (its Files tab in the app). */
-export async function listBotFiles(bot: Bot): Promise<BotFile[]> {
+export async function listBotFiles(bot: Bot, signal?: AbortSignal): Promise<BotFile[]> {
   const out: BotFile[] = [];
   const seen = new Set<string>();
   let pageToken = "";
@@ -246,7 +294,7 @@ export async function listBotFiles(bot: Bot): Promise<BotFile[]> {
     const res = await rpc<{
       files?: { name: string; path: string; sizeBytes?: string; contentType?: string; updatedAtMs?: string }[];
       nextPageToken?: string;
-    }>("ListGrokBotAgentFiles", { agentId: bot.agentId, pageToken });
+    }>("ListGrokBotAgentFiles", { agentId: bot.agentId, pageToken }, signal);
     for (const f of res.files ?? [])
       out.push({ name: f.name, path: f.path, sizeBytes: Number(f.sizeBytes ?? 0), contentType: f.contentType ?? "", updatedAtMs: Number(f.updatedAtMs ?? 0) });
     pageToken = res.nextPageToken ?? "";
@@ -259,27 +307,11 @@ const CHUNK = 4 * 1024 * 1024;
 const MAX_DOWNLOAD = 200 * 1024 * 1024;
 const MAX_UPLOAD = 100 * 1024 * 1024;
 
-/**
- * Signed storage URLs come from the API; still, only plain HTTPS to a public host is fetched, without redirects, so a
- * bad response can't point the client at localhost or the local network.
- */
-async function publicHttps(raw: string): Promise<URL> {
-  const url = new URL(raw);
-  if (url.protocol !== "https:") throw new Error(`Refusing a non-HTTPS storage URL: ${url.protocol}`);
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
-  // ponytail: checked at lookup time like xai.ts, so DNS rebinding between lookup and fetch is not covered.
-  // Lazy: xai.js pulls in the AI SDK, which the bot commands otherwise never load.
-  const { isPrivateAddress } = await import("./xai.js");
-  if (addresses.some((a) => isPrivateAddress(a.address))) throw new Error(`Refusing a storage URL on a private or local address: ${url.host}`);
-  return url;
-}
-
 /** A file name from the bot (untrusted) as a plain, visible name: no folders, control characters or leading dots. */
 export function safeName(name: string): string {
   return (
     basename(name.replace(/\\/g, "/"))
-      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "")
       .replace(/^\.+/, "")
       .slice(0, 200) || "file"
   );
@@ -288,33 +320,41 @@ export function safeName(name: string): string {
 /** Writes data as a new file in dir, never over an existing one (or through a symlink): name, name-2, name-3... */
 export function writeNew(dir: string, name: string, data: Uint8Array): string {
   mkdirSync(dir, { recursive: true });
+  // The folder's real place, held on to: if it turns into a link on the way, nothing is written.
+  return writeNewIn(realpathSync(dir), dir, name, data);
+}
+
+function writeNewIn(real: string, dir: string, name: string, data: Uint8Array): string {
   const ext = extname(name);
   const stem = name.slice(0, name.length - ext.length) || "file";
   for (let n = 1; n < 1000; n++) {
-    const target = join(dir, n === 1 ? `${stem}${ext}` : `${stem}-${n}${ext}`);
+    const file = n === 1 ? `${stem}${ext}` : `${stem}-${n}${ext}`, target = join(real, file);
+    let fd: number;
     try {
-      writeFileSync(target, data, { flag: "wx", mode: 0o600 });
-      return target;
+      fd = openSync(target, "wx", 0o600);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      continue;
+    }
+    try {
+      if (realpathSync(real) !== real || realpathSync(dir) !== real) throw new Error(`${dir} was replaced while the file was on its way; nothing was saved.`);
+      writeFileSync(fd, data);
+      closeSync(fd);
+      return join(dir, file);
+    } catch (err) {
+      // Half a file under the real name would pass for the whole one. But only the file made here is removed: the path may
+      // lead to another one by now.
+      try {
+        const made = fstatSync(fd), there = lstatSync(target);
+        if (made.dev === there.dev && made.ino === there.ino) unlinkSync(target);
+        closeSync(fd);
+      } catch {
+        // gone already, or closed
+      }
+      throw err;
     }
   }
   throw new Error(`Too many files named ${name} in ${dir}`);
-}
-
-async function fetchCapped(url: URL, signal?: AbortSignal): Promise<Buffer> {
-  const timeout = AbortSignal.timeout(120_000);
-  const res = await fetch(url, { redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-  if (!res.ok || !res.body) throw new Error(`Download failed (${res.status})`);
-  if (Number(res.headers.get("content-length")) > MAX_DOWNLOAD) throw new Error(`The file is larger than ${MAX_DOWNLOAD / 1024 / 1024} MB.`);
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  for await (const part of res.body) {
-    size += part.length;
-    if (size > MAX_DOWNLOAD) throw new Error(`The file is larger than ${MAX_DOWNLOAD / 1024 / 1024} MB.`);
-    parts.push(part);
-  }
-  return Buffer.concat(parts);
 }
 
 async function readChunks(path: string, signal?: AbortSignal): Promise<Buffer> {
@@ -344,23 +384,42 @@ async function readChunks(path: string, signal?: AbortSignal): Promise<Buffer> {
  * overwriting) and returns its local path. Uses the signed URL the app would use, else reads it through the API.
  */
 export async function downloadBotFile(bot: Bot, path: string, dir: string, name?: string, signal?: AbortSignal): Promise<string> {
+  return (await downloadBotFileData(bot, path, dir, name, signal)).path;
+}
+
+/** The same, with the bytes that were saved: reading them back from the path could give another file's. */
+export async function downloadBotFileData(bot: Bot, path: string, dir: string, name?: string, signal?: AbortSignal): Promise<{ path: string; data: Buffer }> {
+  const into = resolve(dir);
+  mkdirSync(into, { recursive: true });
+  const real = realpathSync(into);
+  // Files saved for good (the Files tab) live in another store than what was sent in the chat.
+  const alias = /^\/workspace\/grok-bot-files\/([^/]+)\/(bot|user)\/(.+)$/.exec(path);
+  const owner = alias?.[1] ?? /^grok-bot\/agents\/([^/]+)\//.exec(path)?.[1];
+  if (owner && owner !== bot.agentId) throw new Error("That path belongs to another bot.");
+  const saved = Boolean(alias) || path.startsWith("grok-bot/"), wanted = alias?.[3] ?? path;
   const { reads = [] } = await rpc<{ reads?: { path: string; url?: string }[] }>(
-    "ResolveGrokBotAttachmentReads",
-    { agentId: bot.agentId, paths: [path] },
+    saved ? "ResolveGrokBotAgentFileReads" : "ResolveGrokBotAttachmentReads",
+    { agentId: bot.agentId, paths: [wanted], ...(saved ? { store: `GROK_BOT_AGENT_FILE_STORE_${(alias?.[2] ?? "bot").toUpperCase()}` } : {}) },
     signal,
   );
-  const url = reads.find((r) => r.path === path)?.url;
-  const data = url ? await fetchCapped(await publicHttps(url), signal) : await readChunks(path, signal);
-  return writeNew(resolve(dir), safeName(name || path), data);
+  const url = reads.find((r) => r.path === wanted)?.url;
+  if (saved && !url) throw new Error("The app gave no download link for that saved file; check its path with `grokbot bot files`.");
+  const data = url ? await storageGet(url, MAX_DOWNLOAD, signal) : await readChunks(path, signal);
+  return { path: writeNewIn(real, into, safeName(name || path), data), data };
+}
+
+/** A local file that was already read (and checked): these bytes are sent, whatever happens to the path afterwards. */
+export interface LocalFile {
+  name: string;
+  data: Buffer;
 }
 
 /**
  * Uploads a local file for the bot and returns the path SendGrokBotUserMessage takes: an alias in the attachment store,
  * or, for bots that keep files on their own computer, the path it was written to there.
  */
-export async function uploadBotFile(bot: Bot, file: string, signal?: AbortSignal): Promise<{ alias: string; name: string }> {
-  const name = basename(file);
-  const data = readUpload(file);
+export async function uploadBotFile(bot: Bot, file: string | LocalFile, signal?: AbortSignal): Promise<{ alias: string; name: string }> {
+  const { name, data } = typeof file === "string" ? { name: basename(file), data: readUpload(file) } : file;
   const begin = await rpc<{
     mode?: string;
     uploadToken?: string;
@@ -374,36 +433,34 @@ export async function uploadBotFile(bot: Bot, file: string, signal?: AbortSignal
   if (begin.mode === "GROK_BOT_ATTACHMENT_UPLOAD_MODE_USE_BOX") return { alias: await uploadToBox(bot, name, data, signal), name };
   if (begin.mode !== "GROK_BOT_ATTACHMENT_UPLOAD_MODE_SINGLE_PUT" || !begin.put || !begin.uploadToken)
     throw new Error(`The Grok Bot app refused ${name} (${begin.mode ?? "no mode"}${begin.refusal ? `: ${JSON.stringify(begin.refusal)}` : ""}).`);
-  const timeout = AbortSignal.timeout(120_000);
-  const put = await fetch(await publicHttps(begin.put.url), {
-    method: "PUT",
-    headers: begin.put.headers ?? {},
-    body: new Uint8Array(data),
-    redirect: "error",
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-  if (!put.ok) throw new Error(`Upload of ${name} failed (${put.status})`);
-  const done = await rpc<{ alias?: string; refusal?: unknown }>("CompleteGrokBotAttachmentUpload", { uploadToken: begin.uploadToken }, signal);
+  await storagePut(begin.put.url, begin.put.headers ?? {}, data, name, signal);
+  const done = await rpc<{ alias?: string; refusal?: unknown }>("CompleteGrokBotAttachmentUpload", { uploadToken: begin.uploadToken }, signal, false, undefined, true);
   if (!done.alias) throw new Error(`The Grok Bot app did not store ${name}${done.refusal ? `: ${JSON.stringify(done.refusal)}` : "."}`);
   return { alias: done.alias, name };
 }
 
 /** Reads a regular file of at most MAX_UPLOAD bytes, checked on the open descriptor so it can't be swapped meanwhile. */
-function readUpload(file: string): Buffer {
-  const fd = openSync(file, "r");
+export function readUpload(file: string): Buffer {
+  // Non-blocking: opening a named pipe must not hang.
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) throw new Error(`Not a regular file: ${file}`);
-    if (stat.size > MAX_UPLOAD) throw new Error(`${basename(file)} is larger than ${MAX_UPLOAD / 1024 / 1024} MB.`);
-    // One spare byte shows a file that grew after fstat.
-    const data = Buffer.alloc(stat.size + 1);
-    let size = 0;
-    for (let n = 1; n > 0 && size < data.length; size += n) n = readSync(fd, data, size, data.length - size, null);
-    if (size !== stat.size) throw new Error(`${basename(file)} changed while it was being read.`);
-    return data.subarray(0, size);
+    return readAll(fd, file);
   } finally {
     closeSync(fd);
   }
+}
+
+/** Everything behind an open descriptor, at most MAX_UPLOAD bytes. */
+export function readAll(fd: number, file: string): Buffer {
+  const stat = fstatSync(fd);
+  if (!stat.isFile()) throw new Error(`Not a regular file: ${file}`);
+  if (stat.size > MAX_UPLOAD) throw new Error(`${basename(file)} is larger than ${MAX_UPLOAD / 1024 / 1024} MB.`);
+  // One spare byte shows a file that grew after fstat.
+  const data = Buffer.alloc(stat.size + 1);
+  let size = 0;
+  for (let n = 1; n > 0 && size < data.length; size += n) n = readSync(fd, data, size, data.length - size, null);
+  if (size !== stat.size) throw new Error(`${basename(file)} changed while it was being read.`);
+  return data.subarray(0, size);
 }
 
 /** Writes the file straight onto the bot's computer, in chunks, as the app does when the store isn't used. */
@@ -479,7 +536,7 @@ export function parseEntries(entries: RawEntry[]): BotEntry[] {
         const closed = body.widgetDismissed === true || body.respondedValue != null;
         const approval = { action: str(m.ask.action) ?? "act", target: str(m.ask.target) ?? "", status: closed ? "closed" : str(m.ask.status) ?? "pending" };
         const state = approval.status === "pending" ? "waiting for approval in the Grok Bot app" : approval.status;
-        out.push({ seq, from: "bot", text: `[asks to ${approval.action} on your computer (${state}): ${approval.target}]`, approval });
+        out.push({ seq, from: "bot", text: `[asks to ${approval.action} on your computer (${state}): ${redact(approval.target)}]`, approval });
       } else if (m.type === "secret-request") {
         const pending = body.secretProvided !== true && body.widgetDismissed !== true && body.respondedValue == null;
         out.push({ seq, from: "bot", text: pending ? "[waiting for a secret; use bot_secrets_list for the request id]" : body.secretProvided === true ? "[secret provided]" : "[secret request closed]", secretRequest: { pending } });
@@ -524,8 +581,8 @@ async function pageBack(bot: Bot, stop: (raw: RawEntry[]) => boolean, signal?: A
   throw new Error(`The chat has more than ${MAX_PAGES * PAGE} entries to go through; read it in the Grok Bot app.`);
 }
 
-export async function readBot(bot: Bot, limit = 20): Promise<BotEntry[]> {
-  return parseEntries(await pageBack(bot, (raw) => parseEntries(raw).length >= limit)).slice(-limit);
+export async function readBot(bot: Bot, limit = 20, signal?: AbortSignal): Promise<BotEntry[]> {
+  return parseEntries(await pageBack(bot, (raw) => parseEntries(raw).length >= limit, signal)).slice(-limit);
 }
 
 /** Every message after seq. */
@@ -574,7 +631,7 @@ export interface SendOptions {
   /** Called when the bot's current activity changes, e.g. "is opening the browser". */
   onActivity?: (activity: string) => void;
   /** Local files to attach (screenshots, specs...). */
-  files?: string[];
+  files?: (string | LocalFile)[];
   /** Machine id of one of the user's computers (listComputers) to run the task on, instead of the bot's own. */
   machineId?: string;
 }
@@ -594,9 +651,11 @@ export interface WaitOptions {
 }
 
 export interface SendOptions extends WaitOptions {
+  /** Told when the message is about to go out, and when the app has taken it: after an error, whether it may have been sent. */
+  onStage?: (stage: "sending" | "sent") => void;
   wait?: boolean;
   /** Local files to attach (screenshots, specs...). */
-  files?: string[];
+  files?: (string | LocalFile)[];
   /** Machine id of one of the user's computers (listComputers) to run the task on, instead of the bot's own. */
   machineId?: string;
 }
@@ -620,6 +679,7 @@ export async function sendToBot(bot: Bot, text: string, opts: SendOptions = {}):
   const after = maxSeq(await rawEntries(bot, 1, undefined, signal));
   if (!Number.isSafeInteger(after) || after < 0) throw new Error("The transcript has an invalid sequence number; no message was sent.");
   const settledBefore = (await botStatus(bot, signal)).settledAtMs;
+  opts.onStage?.("sending");
   const res = await rpc<{ dispatched?: boolean; refusal?: unknown }>(
     "SendGrokBotUserMessage",
     {
@@ -634,10 +694,16 @@ export async function sendToBot(bot: Bot, text: string, opts: SendOptions = {}):
     },
     signal,
   );
-  if (!res.dispatched) throw new Error(`The bot did not accept the message${res.refusal ? `: ${JSON.stringify(res.refusal)}` : "."}`);
+  // 409: refused for certain, like an HTTP refusal. A reply that says neither leaves it open.
+  if (res.refusal && res.dispatched !== true) throw new ApiError(409, `The bot did not accept the message: ${JSON.stringify(res.refusal)}`);
+  if (res.refusal || res.dispatched !== true) throw new Error("The app did not confirm the message; look at the bot's chat before sending it again.");
+  opts.onStage?.("sent");
   if (opts.wait === false) return { replies: [], done: false, afterSeq: after };
   return waitForBot(bot, { ...opts, after, settledBefore });
 }
+
+/** Failed looks in a row that waitForBot puts up with. */
+const MAX_MISSES = 3;
 
 /**
  * Waits until the bot has finished working on the user's last message (or on what came after seq `after`): a turn
@@ -649,8 +715,28 @@ export async function waitForBot(
   opts: WaitOptions & { after?: number; settledBefore?: number } = {},
 ): Promise<BotRun> {
   if (opts.after !== undefined && (!Number.isSafeInteger(opts.after) || opts.after < 0)) throw new Error("after_seq must be a non-negative safe integer.");
-  const after = opts.after ?? (await readBot(bot, 30)).findLast((e) => e.from === "you")?.seq ?? 0;
   const settledBefore = opts.settledBefore ?? 0;
+  const within = (ms: number) => AbortSignal.any([AbortSignal.timeout(ms), ...(opts.signal ? [opts.signal] : [])]);
+  let misses = 0;
+  // Only for reads: one slow or failed look is no reason to leave a bot that is at work. A refusal stays a refusal.
+  const look = async <T>(limit: AbortSignal, work: (limit: AbortSignal) => Promise<T>): Promise<T | undefined> => {
+    try {
+      const found = await work(limit);
+      misses = 0;
+      return found;
+    } catch (err) {
+      if (limit.aborted || (err instanceof ApiError && err.refused) || ++misses > MAX_MISSES) throw err;
+      return undefined;
+    }
+  };
+  // Where to start has a time limit of its own: without it there is no cursor to hand back.
+  let start = opts.after;
+  for (const limit = within(60_000); start === undefined; ) {
+    const chat = await look(limit, (s) => readBot(bot, 30, s));
+    if (chat) start = chat.findLast((e) => e.from === "you")?.seq ?? 0;
+    else await sleep(3000, limit);
+  }
+  const after = start, pollSignal = within(opts.timeoutMs ?? 10 * 60_000);
   const replies: BotEntry[] = [];
   const mutable = (entry: BotEntry) => entry.streaming || entry.secretRequest?.pending || entry.approval?.status === "pending";
   const cursor = () => {
@@ -658,7 +744,6 @@ export async function waitForBot(
     if (pending.length) return Math.max(after, Math.min(...pending.map(entry => entry.seq)) - 1);
     return replies.reduce((seq, entry) => Math.max(seq, entry.seq), after);
   };
-  const pollSignal = AbortSignal.any([AbortSignal.timeout(opts.timeoutMs ?? 10 * 60_000), ...(opts.signal ? [opts.signal] : [])]);
   let idlePolls = 0;
   let activity = "";
   try {
@@ -666,8 +751,13 @@ export async function waitForBot(
       if (!first || opts.after !== undefined) await sleep(3000, pollSignal);
       if (pollSignal.aborted) break;
       // Checked before reading, so replies written just before the bot stopped are still collected.
-      const status = await botStatus(bot, pollSignal);
-      for (const e of (await entriesAfter(bot, after, pollSignal)).filter((e) => e.from === "bot")) {
+      const now = await look(pollSignal, async (s) => ({ status: await botStatus(bot, s), entries: await entriesAfter(bot, after, s) }));
+      if (!now) {
+        idlePolls = 0;
+        continue;
+      }
+      const { status } = now;
+      for (const e of now.entries.filter((e) => e.from === "bot")) {
         const i = replies.findIndex((r) => r.seq === e.seq);
         // Approvals are updated in place (pending -> allowed), so keep the latest version.
         if (i >= 0) replies[i] = e;
@@ -682,8 +772,8 @@ export async function waitForBot(
         // Keep a mutable pending entry within the next read window: its state can change without a new seq.
         return { replies, done: false, blocked: pendingSecret ? "secret" : "approval", afterSeq: cursor() };
       }
-      const now = status.running ? status.activity : "";
-      if (now && now !== activity) opts.onActivity?.((activity = now));
+      const doing = status.running ? status.activity : "";
+      if (doing && doing !== activity) opts.onActivity?.((activity = doing));
       // Three idle polls in a row: a bot can pause between its "on it" turn and the real work. A bot waiting for the
       // user's approval is not running either, but it isn't done.
       idlePolls = status.settledAtMs > settledBefore && !status.running && !replies.some(mutable) ? idlePolls + 1 : 0;
